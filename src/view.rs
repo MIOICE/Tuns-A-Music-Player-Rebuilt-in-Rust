@@ -42,10 +42,11 @@ pub struct View {
     pub last_song: Option<usize>,
     pub wave: Overlay,
     pub time_left: Overlay,
-    /// 按了 ⌘F，下一帧把光标放进搜索框
+    /// 按了 Ctrl+F，下一帧把光标放进搜索框
     pub find: bool,
     pub hover: Option<f32>,
     pub dragging: bool,
+    pub maximized: bool,
     pub progress: f32,
     pub grip: f32,
     digits: Digits,
@@ -78,6 +79,7 @@ impl View {
             find: false,
             hover: None,
             dragging: false,
+            maximized: false,
             progress: 0.0,
             grip: 0.0,
             digits: Digits::default(),

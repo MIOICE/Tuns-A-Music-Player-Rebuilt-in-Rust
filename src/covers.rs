@@ -1,17 +1,13 @@
 //! 封面：读取、缓存、像素化，并从中取出整套配色。
 
-use crate::{apple::Script, library::Library, mood::MOODS};
+use crate::{library::Library, mood::MOODS};
 use egui::ColorImage;
 use image::{RgbaImage, imageops::{self, FilterType}};
-use serde_json::json;
 use std::{
     cell::{Cell, RefCell},
     collections::{HashMap, hash_map::DefaultHasher},
     hash::{Hash, Hasher},
-    path::PathBuf,
     rc::Rc,
-    sync::{Arc, Condvar, Mutex, mpsc::{Receiver, channel}},
-    thread,
 };
 
 pub const HAZE: [u32; 2] = [40, 25];
@@ -38,58 +34,16 @@ pub struct Cover {
     pub haze: Vec<[f32; 3]>,
 }
 
-struct Wish {
-    key: String,
-    /// 歌单编号和第几首；None 表示“正在播放的这首”
-    place: Option<(String, usize)>,
-    db: i64,
-    big: bool,
-}
-
-type Wishes = Arc<(Mutex<Vec<Wish>>, Condvar)>;
-type Done = (String, Option<(Cover, Option<ColorImage>)>);
-
 pub struct Covers {
-    /// None = 还在读
-    ready: RefCell<HashMap<String, Option<Rc<Cover>>>>,
+    ready: RefCell<HashMap<String, Rc<Cover>>>,
     /// 大图占内存，只留最近几张
-    big: RefCell<Vec<(String, Option<Rc<ColorImage>>)>>,
+    big: RefCell<Vec<(String, Rc<ColorImage>)>>,
     version: Cell<u32>,
-    remote: Option<(Wishes, Receiver<Done>)>,
 }
 
 impl Covers {
-    pub fn new(remote: bool) -> Self {
-        let remote = remote.then(|| {
-            let wishes = Wishes::default();
-            let (sender, done) = channel();
-            let queue = wishes.clone();
-            thread::spawn(move || {
-                let folder = cache_folder();
-                let _ = std::fs::create_dir_all(&folder);
-                let mut script = None;
-                loop {
-                    let wish = {
-                        let (list, bell) = &*queue;
-                        let mut list = bell.wait_while(list.lock().unwrap(), |list| list.is_empty()).unwrap();
-                        list.pop().expect("上面等到了非空") // 后进先出：刚滚动到眼前的先读
-                    };
-                    let result = fetch(&folder, &mut script, &wish);
-                    if sender.send((wish.key, result)).is_err() {
-                        return;
-                    }
-                }
-            });
-            (wishes, done)
-        });
-        Self { ready: Default::default(), big: Default::default(), version: Cell::new(0), remote }
-    }
-
-    /// 是否还有封面没读完
-    #[cfg(feature = "film")]
-    pub fn waiting(&self) -> bool {
-        self.receive();
-        self.ready.borrow().values().any(Option::is_none) || self.big.borrow().iter().any(|(_, image)| image.is_none())
+    pub fn new() -> Self {
+        Self { ready: Default::default(), big: Default::default(), version: Cell::new(0) }
     }
 
     /// 封面每多一张加一，界面据此决定要不要重画
@@ -101,27 +55,7 @@ impl Covers {
         self.version.set(self.version.get() + 1);
     }
 
-    /// 收下后台读好的封面
-    pub fn receive(&self) {
-        let Some((_, done)) = &self.remote else { return };
-        for (key, result) in done.try_iter() {
-            let (cover, big) = match result {
-                Some((cover, big)) => (cover, big),
-                // 没有封面的歌，按名字画一张
-                None => {
-                    let drawn = drawing(&key);
-                    (Cover::new(&drawn), Some(picture(&drawn, BIG, FilterType::Nearest)))
-                }
-            };
-            if let Some(big) = big {
-                self.keep_big(key.clone(), Some(Rc::new(big)));
-            }
-            self.ready.borrow_mut().insert(key, Some(Rc::new(cover)));
-            self.changed();
-        }
-    }
-
-    fn keep_big(&self, key: String, image: Option<Rc<ColorImage>>) {
+    fn keep_big(&self, key: String, image: Rc<ColorImage>) {
         let mut big = self.big.borrow_mut();
         big.retain(|(k, _)| *k != key);
         big.push((key, image));
@@ -130,33 +64,23 @@ impl Covers {
         }
     }
 
-    fn wish(&self, key: &str, library: &Library, song: usize, big: bool) {
-        match &self.remote {
-            Some((wishes, _)) => {
-                let place = library.locate(song).map(|(id, index)| (id.to_string(), index));
-                wishes.0.lock().unwrap().push(Wish { key: key.into(), place, db: library.songs[song].db, big });
-                wishes.1.notify_one();
-            }
-            None => {
-                let drawn = drawing(key);
-                self.ready.borrow_mut().insert(key.into(), Some(Rc::new(Cover::new(&drawn))));
-                if big {
-                    self.keep_big(key.into(), Some(Rc::new(picture(&drawn, BIG, FilterType::Nearest))));
-                }
-                self.changed();
-            }
+    fn draw(&self, key: &str, big: bool) {
+        let drawn = drawing(key);
+        self.ready.borrow_mut().insert(key.into(), Rc::new(Cover::new(&drawn)));
+        if big {
+            self.keep_big(key.into(), Rc::new(picture(&drawn, BIG, FilterType::Nearest)));
         }
+        self.changed();
     }
 
-    /// 某首歌的封面。第一次问时开始读取，读好之前返回 None
+    /// 某首歌的封面
     pub fn song(&self, library: &Library, song: usize) -> Option<Rc<Cover>> {
         let key = library.songs[song].cover();
         if let Some(known) = self.ready.borrow().get(&key) {
-            return known.clone();
+            return Some(known.clone());
         }
-        self.ready.borrow_mut().insert(key.clone(), None);
-        self.wish(&key, library, song, false);
-        self.ready.borrow().get(&key).cloned().flatten()
+        self.draw(&key, false);
+        self.ready.borrow().get(&key).cloned()
     }
 
     /// 某首歌的大图，展开播放页时用
@@ -164,14 +88,13 @@ impl Covers {
         let key = library.songs[song].cover();
         let find = || self.big.borrow().iter().find(|(k, _)| *k == key).map(|(_, image)| image.clone());
         if let Some(known) = find() {
-            return known;
+            return Some(known);
         }
-        self.keep_big(key.clone(), None);
-        self.wish(&key, library, song, true);
-        find().flatten()
+        self.draw(&key, true);
+        find()
     }
 
-    /// 歌单封面。Apple Music 不提供，所以用前四张不同的专辑封面拼一张
+    /// 歌单封面：用前四张不同的专辑封面拼一张
     pub fn collage(&self, library: &Library, songs: &[usize]) -> Option<(String, Rc<Cover>)> {
         let mut albums: Vec<(String, usize)> = Vec::new();
         for &song in songs {
@@ -188,7 +111,7 @@ impl Covers {
             return Some((key.clone(), self.song(library, *song)?));
         }
         let key = format!("歌单:{}", albums.iter().map(|(key, _)| key.as_str()).collect::<Vec<_>>().join("&"));
-        if let Some(Some(known)) = self.ready.borrow().get(&key) {
+        if let Some(known) = self.ready.borrow().get(&key) {
             return Some((key, known.clone()));
         }
         let parts: Vec<_> = albums.iter().map(|(_, song)| self.song(library, *song)).collect();
@@ -201,50 +124,9 @@ impl Covers {
         let mut cover = Cover::new(&sheet);
         cover.thumb = picture(&sheet, THUMB * 2, FilterType::Nearest);
         let cover = Rc::new(cover);
-        self.ready.borrow_mut().insert(key.clone(), Some(cover.clone()));
+        self.ready.borrow_mut().insert(key.clone(), cover.clone());
         Some((key, cover))
     }
-}
-
-fn cache_folder() -> PathBuf {
-    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
-    home.join("Library/Caches/tuns/covers")
-}
-
-/// 在后台线程里运行：先看本机缓存，没有再问 Apple Music
-fn fetch(folder: &std::path::Path, script: &mut Option<Script>, wish: &Wish) -> Option<(Cover, Option<ColorImage>)> {
-    let path = folder.join(format!("{:016x}", hash(&wish.key)));
-    if !path.exists() {
-        if script.is_none() {
-            *script = Script::start().ok();
-        }
-        let (id, index) = match &wish.place {
-            Some((id, index)) => (Some(id), *index),
-            None => (None, 0),
-        };
-        let args = json!({ "id": id, "index": index, "path": path.to_str()?, "db": wish.db });
-        match script.as_mut()?.call("art", args) {
-            Ok(saved) if saved.as_bool() == Some(true) => {}
-            Ok(_) => return None,
-            Err(failure) => {
-                if failure.code == 0 {
-                    *script = None; // 进程可能已退出，下次重新启动
-                }
-                return None;
-            }
-        }
-    }
-    let bytes = std::fs::read(&path).ok()?;
-    let image = image::load_from_memory(&bytes).ok()?.to_rgba8();
-    let image = square(image);
-    let big = wish.big.then(|| picture(&image, BIG.min(image.width()), FilterType::Triangle));
-    Some((Cover::new(&image), big))
-}
-
-fn square(image: RgbaImage) -> RgbaImage {
-    let (w, h) = image.dimensions();
-    let side = w.min(h);
-    if w == h { image } else { imageops::crop_imm(&image, (w - side) / 2, (h - side) / 2, side, side).to_image() }
 }
 
 fn hash(text: &str) -> u64 {
@@ -484,7 +366,7 @@ mod tests {
     #[test]
     fn playlist_cover_is_made_of_album_covers() {
         let library = Library::demo();
-        let covers = Covers::new(false);
+        let covers = Covers::new();
         let (key, cover) = covers.collage(&library, &library.playlists[0].songs).unwrap();
         assert!(key.starts_with("歌单:"));
         assert_eq!(cover.thumb.resolution(), [320, 320]);

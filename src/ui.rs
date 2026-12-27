@@ -5,7 +5,7 @@ use crate::{
     browse::{Listing, ROW, Source},
     controls::{self, Tap},
     covers::Cover,
-    geometry::{BANNER, Geometry},
+    geometry::{BANNER, Geometry, TOP, WIN_BTN},
     mood::Params,
     player::{Mode, clock},
     timeline,
@@ -49,13 +49,14 @@ pub enum Action {
     Search(String),
     /// 开关歌词
     Lyrics(bool),
-    /// 连接 Apple Music，或打开它
-    Connect,
-    OpenMusic,
-    /// 打开系统的权限设置
-    OpenPrivacy,
+    /// 进入演示模式
+    Demo,
     /// 是否用磨砂风
     Frosted(bool),
+    /// 窗口控制：最小化、最大化/还原、关闭
+    Minimize,
+    Maximize,
+    Close,
 }
 
 /// 画界面需要的一切
@@ -127,27 +128,26 @@ impl Theme {
 pub fn fonts() -> egui::FontDefinitions {
     let mut fonts = egui::FontDefinitions::default();
     let mut opened: HashMap<String, &'static [u8]> = HashMap::new();
-    let mut add = |name: &str, path: &str, index: u32, weight: Option<f32>| {
+    let dir = std::env::var("WINDIR").unwrap_or_else(|_| r"C:\Windows".into());
+    let mut add = |name: &str, file: &str, index: u32| {
+        let path = format!(r"{dir}\Fonts\{file}");
         // 字体来自系统；读不到就跳过，用 egui 自带的
-        let bytes = opened.get(path).copied().or_else(|| map_file(path));
+        let bytes = opened.get(&path).copied().or_else(|| map_file(&path));
         if let Some(bytes) = bytes {
-            opened.insert(path.into(), bytes);
+            opened.insert(path, bytes);
             let mut data = egui::FontData::from_static(bytes);
             data.index = index;
-            if let Some(weight) = weight {
-                data.tweak.coords = egui::epaint::text::VariationCoords::new([(b"wght", weight)]);
-            }
             fonts.font_data.insert(name.into(), Arc::new(data));
             return true;
         }
         false
     };
-    let hiragino = "/System/Library/Fonts/Hiragino Sans GB.ttc";
-    let latin = add("latin", "/System/Library/Fonts/SFNS.ttf", 0, None);
-    let latin_bold = add("latin bold", "/System/Library/Fonts/SFNS.ttf", 0, Some(680.0));
-    let chinese = add("chinese", hiragino, 0, None);
-    let bold = add("bold", hiragino, 2, None);
-    let korean = add("korean", "/System/Library/Fonts/AppleSDGothicNeo.ttc", 0, None);
+    let latin = add("latin", "segoeui.ttf", 0);
+    let latin_bold = add("latin bold", "segoeuib.ttf", 0);
+    let chinese = add("chinese", "msyh.ttc", 0);
+    let bold = add("bold", "msyhbd.ttc", 0);
+    let korean = add("korean", "malgun.ttf", 0);
+    let korean_bold = add("korean bold", "malgunbd.ttf", 0);
 
     let fallback = fonts.families[&FontFamily::Proportional].clone();
     let family = |names: &[(&str, bool)]| {
@@ -155,7 +155,14 @@ pub fn fonts() -> egui::FontDefinitions {
         found.chain(fallback.clone()).collect::<Vec<_>>()
     };
     let regular = family(&[("latin", latin), ("chinese", chinese), ("korean", korean)]);
-    let heavy = family(&[("latin bold", latin_bold), ("bold", bold), ("latin", latin), ("chinese", chinese), ("korean", korean)]);
+    let heavy = family(&[
+        ("latin bold", latin_bold),
+        ("bold", bold),
+        ("korean bold", korean_bold),
+        ("latin", latin),
+        ("chinese", chinese),
+        ("korean", korean),
+    ]);
     fonts.families.insert(FontFamily::Proportional, regular);
     fonts.families.insert(FontFamily::Name("bold".into()), heavy);
     fonts
@@ -447,7 +454,7 @@ fn search_box() -> Id {
 fn search(ui: &mut Ui, scene: &Scene) -> Option<Action> {
     let Scene { view, theme, .. } = scene;
     let style = scene.style();
-    let area = Rect::from_min_size(pos2(12.0, 42.0), vec2(180.0, 32.0));
+    let area = Rect::from_min_size(pos2(12.0, TOP), vec2(180.0, 32.0));
     let focused = typing(ui.ctx());
     ui.painter().rect_filled(area, 9.0 * style, soft(theme.ink, if focused { 0.16 } else { 0.10 }));
     if focused {
@@ -489,16 +496,13 @@ fn search(ui: &mut Ui, scene: &Scene) -> Option<Action> {
     (query != view.browse.query).then_some(Action::Search(query))
 }
 
-/// 侧栏底部的连接状态，也是连接入口
+/// 侧栏底部的来源状态
 fn connection(ui: &Ui, scene: &Scene, bottom: f32) -> Option<Action> {
     let theme = scene.theme;
     let area = Rect::from_min_size(pos2(12.0, bottom - 74.0), vec2(180.0, 32.0));
-    let (note, action, strength) = match &scene.world.link {
+    let (words, action, strength) = match &scene.world.link {
         Link::Demo => ("演示数据", None, 0.35),
-        Link::Idle => ("点击连接", Some(Action::Connect), 0.35),
-        Link::Connecting => ("连接中…", None, 0.6),
-        Link::Ready => ("已连接", Some(Action::OpenMusic), 1.0),
-        Link::Denied | Link::Broken(_) => ("未连接，点击重试", Some(Action::Connect), 0.35),
+        Link::Idle => ("本地音乐 · 点击演示", Some(Action::Demo), 0.35),
     };
     let response = hit(ui, "connection", area);
     if response.hovered() && action.is_some() {
@@ -506,55 +510,40 @@ fn connection(ui: &Ui, scene: &Scene, bottom: f32) -> Option<Action> {
     }
     let dot = Rect::from_center_size(pos2(area.left() + 16.0, area.center().y), vec2(8.0, 8.0));
     ui.painter().rect_filled(dot, 4.0 * scene.style(), soft(theme.accent, strength));
-    let words = if scene.world.link == Link::Demo { note.to_string() } else { format!("Apple Music · {note}") };
-    line(ui.painter(), pos2(area.left() + 30.0, area.center().y), &words, regular(12.0), soft(theme.ink, 0.75), 146.0);
+    line(ui.painter(), pos2(area.left() + 30.0, area.center().y), words, regular(12.0), soft(theme.ink, 0.75), 146.0);
     if response.clicked() { action } else { None }
 }
 
-/// 还没有歌单时，请用户连接 Apple Music，或说明哪里出了问题
+/// 还没有歌单时的引导页
 fn welcome(ui: &Ui, scene: &Scene, area: Rect) -> Option<Action> {
     let theme = scene.theme;
-    let ready = "连接成功，但 Apple Music 里还没有歌单。新建一个后重新打开播放器即可。";
-    let (title, about, button, extra) = match &scene.world.link {
+    let (title, about, button) = match &scene.world.link {
         Link::Idle => (
-            "连接 Apple Music",
-            "读取你的歌单、封面和收藏，并控制播放。系统会弹窗请你允许控制 Music，声音仍由 Apple Music 播放。".to_string(),
-            Some(("连接", Action::Connect)),
-            None,
+            "本地音乐（Windows 版）",
+            "第一阶段已完成 Windows 界面与渲染适配，本地扫描和音频播放将在下一阶段接入。现在可以先体验演示数据。",
+            Some(("进入演示", Action::Demo)),
         ),
-        Link::Connecting => ("正在连接…", "如果出现系统弹窗，请点“允许”。".into(), None, None),
-        Link::Denied => (
-            "没有获得权限",
-            "请在“隐私与安全性 → 自动化”里，允许本程序控制 Music，然后重试。".into(),
-            Some(("打开系统设置", Action::OpenPrivacy)),
-            Some(("重试", Action::Connect)),
-        ),
-        Link::Broken(reason) => ("连接断开了", format!("原因：{reason}"), Some(("重新连接", Action::Connect)), None),
-        Link::Ready | Link::Demo => ("还没有歌单", ready.into(), None, None),
+        Link::Demo => ("还没有歌单", "演示歌单为空。", None),
     };
     let painter = ui.painter();
     let top = pos2(area.center().x, area.top() + 24.0);
     text(painter, top, Align2::CENTER_CENTER, title, bold(26.0), theme.ink);
-    let mut job = egui::text::LayoutJob::simple(about, regular(14.0), soft(theme.ink, 0.72), 460.0);
+    let mut job = egui::text::LayoutJob::simple(about.into(), regular(14.0), soft(theme.ink, 0.72), 460.0);
     job.halign = egui::Align::Center;
     let galley = painter.layout_job(job);
     let below = top.y + 34.0 + galley.size().y;
     painter.galley(pos2(top.x, top.y + 28.0), galley, theme.ink);
 
     let mut action = None;
-    let buttons: Vec<_> = [button, extra].into_iter().flatten().collect();
-    let mut x = top.x - (buttons.len() as f32 * 150.0 - 10.0) * 0.5;
-    for (i, (name, goal)) in buttons.into_iter().enumerate() {
-        let area = Rect::from_min_size(pos2(x, below + 18.0), vec2(140.0, 42.0));
-        let response = hit(ui, ("welcome", i), area);
-        let face = if i == 0 { theme.play } else { soft(theme.ink, 0.12) };
+    if let Some((name, goal)) = button {
+        let area = Rect::from_min_size(pos2(top.x - 70.0, below + 18.0), vec2(140.0, 42.0));
+        let response = hit(ui, ("welcome", 0usize), area);
         let area = if response.hovered() { area.expand(1.5) } else { area };
-        painter.rect_filled(area, 21.0 * scene.style(), face);
-        text(painter, area.center(), Align2::CENTER_CENTER, name, regular(15.0), if i == 0 { theme.play_icon } else { theme.ink });
+        painter.rect_filled(area, 21.0 * scene.style(), theme.play);
+        text(painter, area.center(), Align2::CENTER_CENTER, name, regular(15.0), theme.play_icon);
         if response.clicked() {
             action = Some(goal);
         }
-        x += 150.0;
     }
     action
 }
@@ -591,8 +580,8 @@ pub fn library(ui: &mut Ui, scene: &Scene) -> Shown {
     }
 
     // 侧栏：选中的底色在两个歌单之间滑动；看搜索结果时没有选中的歌单，底色淡出
-    text(&painter, pos2(24.0, 96.0), Align2::LEFT_CENTER, "歌单", regular(12.0), soft(theme.ink, 0.65));
-    let side = Rect::from_min_max(pos2(12.0, 112.0), pos2(panel.left() - 12.0, panel.bottom() - 82.0));
+    text(&painter, pos2(24.0, TOP + 54.0), Align2::LEFT_CENTER, "歌单", regular(12.0), soft(theme.ink, 0.65));
+    let side = Rect::from_min_max(pos2(12.0, TOP + 70.0), pos2(panel.left() - 12.0, panel.bottom() - 82.0));
     let k = browse.switch.value;
     let (from, to) = (browse.previous.playlist(), current.playlist());
     let place = match (from, to) {
@@ -838,7 +827,7 @@ pub fn now_playing(ui: &mut Ui, scene: &Scene) -> Option<Action> {
             text(&painter, at, Align2::RIGHT_CENTER, &player.remaining(), regular(40.0), soft(theme.ink, 0.85 * style));
         }
     }
-    let side = Rect::from_min_max(pos2(0.0, 40.0), pos2(panel.left(), panel.bottom() - 40.0));
+    let side = Rect::from_min_max(pos2(0.0, TOP), pos2(panel.left(), panel.bottom() - 40.0));
     history(ui, scene, side).or(switched)
 }
 
@@ -988,9 +977,67 @@ fn history(ui: &mut Ui, scene: &Scene, side: Rect) -> Option<Action> {
     action
 }
 
+/// 无边框窗口的顶部一体化栏：左侧淡色标题，右侧最小化 / 最大化 / 关闭
+fn window_bar(ui: &Ui, scene: &Scene) -> Option<Action> {
+    let mut action = None;
+    let (theme, style) = (scene.theme, scene.style());
+    let painter = ui.painter();
+    let width = scene.g.window[0] / scene.g.dpi;
+    let mid_y = TOP * 0.5;
+    text(painter, pos2(16.0, mid_y), Align2::LEFT_CENTER, "Tuns", regular(12.0), soft(theme.ink, 0.52));
+
+    let buttons = [(Action::Minimize, "win_min"), (Action::Maximize, "win_max"), (Action::Close, "win_close")];
+    let left = width - WIN_BTN * 3.0;
+    let weight = lerp(1.6..=1.35, style);
+    for (i, (goal, id)) in buttons.into_iter().enumerate() {
+        let x = left + i as f32 * WIN_BTN;
+        let area = Rect::from_min_size(pos2(x, 0.0), vec2(WIN_BTN, TOP));
+        let response = hit(ui, id, area);
+        let close = goal == Action::Close;
+        if response.hovered() {
+            let pill = area.shrink2(vec2(3.0, 4.0));
+            let fill = if close { Color32::from_rgba_unmultiplied(220, 62, 68, 225) } else { soft(theme.ink, 0.11) };
+            painter.rect_filled(pill, 6.0 * style, fill);
+        }
+        let ink = if close && response.hovered() {
+            Color32::WHITE
+        } else {
+            soft(theme.ink, if response.hovered() { 0.98 } else { 0.68 })
+        };
+        let stroke = Stroke::new(weight, ink);
+        let c = pos2(area.center().x.round(), area.center().y.round());
+        match goal {
+            Action::Minimize => {
+                painter.line_segment([c - vec2(4.5, 0.0), c + vec2(4.5, 0.0)], stroke);
+            }
+            Action::Maximize => {
+                if scene.view.maximized {
+                    let front = Rect::from_center_size(c + vec2(-1.0, 1.0), vec2(7.0, 7.0));
+                    painter.rect_stroke(front, 1.0 * style, stroke, egui::StrokeKind::Middle);
+                    let back = Rect::from_center_size(c + vec2(1.0, -1.0), vec2(7.0, 7.0));
+                    painter.line_segment([pos2(back.left(), back.top()), pos2(back.right(), back.top())], stroke);
+                    painter.line_segment([pos2(back.right(), back.top()), pos2(back.right(), back.bottom())], stroke);
+                } else {
+                    let box_rect = Rect::from_center_size(c, vec2(8.5, 8.5));
+                    painter.rect_stroke(box_rect, 1.2 * style, stroke, egui::StrokeKind::Middle);
+                }
+            }
+            Action::Close => {
+                painter.line_segment([c - vec2(4.0, 4.0), c + vec2(4.0, 4.0)], stroke);
+                painter.line_segment([c + vec2(-4.0, 4.0), c + vec2(4.0, -4.0)], stroke);
+            }
+            _ => {}
+        }
+        if response.clicked() {
+            action = Some(goal);
+        }
+    }
+    action
+}
+
 /// 底部播放条，两页共用；展开时，小封面从这里长成大封面
 pub fn bar(ui: &mut Ui, scene: &Scene) -> Option<Action> {
-    let mut action = None;
+    let mut action = window_bar(ui, scene);
     let Scene { world, view, g, theme, .. } = scene;
     let (player, theme, style, k) = (&world.player, *theme, scene.style(), view.expand.value);
     let painter = ui.painter().clone();
@@ -1260,6 +1307,10 @@ mod tests {
                 assert_eq!(at(428.0), Some(Action::Mode(Mode::LoopAll)));
                 assert_eq!(at(bar_area.w - 30.0), Some(Action::Expand(opens)));
                 assert_eq!(at(bar_area.w - 72.0), Some(Action::Lyrics(true)));
+                let w = scene.g.window[0];
+                assert_eq!(click(w - WIN_BTN * 2.5, TOP * 0.5, |ui| bar(ui, scene)), Some(Action::Minimize));
+                assert_eq!(click(w - WIN_BTN * 1.5, TOP * 0.5, |ui| bar(ui, scene)), Some(Action::Maximize));
+                assert_eq!(click(w - WIN_BTN * 0.5, TOP * 0.5, |ui| bar(ui, scene)), Some(Action::Close));
             });
         }
     }
@@ -1267,7 +1318,7 @@ mod tests {
     #[test]
     fn timeline_nodes_play_songs() {
         in_both_styles(1.0, |scene| {
-            let middle = (40.0 + scene.g.panel.y + scene.g.panel.h - 40.0) * 0.5;
+            let middle = (TOP + scene.g.panel.y + scene.g.panel.h - 40.0) * 0.5;
             let at = |y: f32| click(100.0, y, |ui| now_playing(ui, scene));
             assert_eq!(at(middle + 60.0), Some(Action::Jump(2)));
             assert_eq!(at(middle - 60.0), Some(Action::Jump(0)));
@@ -1338,26 +1389,18 @@ mod tests {
         assert_eq!(clicked, Some(Action::Play(1, 1)));
     }
 
-    /// 每种连接状态下，都要有合适的按钮，而且不能崩溃
+    /// 空歌单时提供演示入口，且各层绘制不崩溃
     #[test]
-    fn empty_library_offers_a_way_to_connect() {
-        let links = [
-            (Link::Idle, Some(Action::Connect)),
-            (Link::Connecting, None),
-            (Link::Broken("x".into()), Some(Action::Connect)),
-        ];
-        for (link, expected) in links {
-            let mut world = World::idle();
-            world.link = link.clone();
-            let mut view = View::new();
-            view.tick(&world, 0.016);
-            let theme = Theme::new(&view.params, 0.0);
-            let scene = Scene { world: &world, view: &view, g: Geometry::new(1180, 760, 1.0, 0.0), theme, beat: 0.0 };
-            let page = Page::new(scene.g.panel.points(1.0), 0.0);
-            let found = (0..16).find_map(|i| click(page.list.center().x, page.list.top() + 40.0 + i as f32 * 12.0, |ui| library(ui, &scene).action));
-            assert_eq!(found, expected, "{link:?}");
-            assert_eq!(click(700.0, 500.0, |ui| now_playing(ui, &scene)), None);
-            assert_eq!(click(346.0, 704.0, |ui| bar(ui, &scene)), Some(Action::Toggle));
-        }
+    fn empty_library_offers_demo_entry() {
+        let world = World::idle();
+        let mut view = View::new();
+        view.tick(&world, 0.016);
+        let theme = Theme::new(&view.params, 0.0);
+        let scene = Scene { world: &world, view: &view, g: Geometry::new(1180, 760, 1.0, 0.0), theme, beat: 0.0 };
+        let page = Page::new(scene.g.panel.points(1.0), 0.0);
+        let found = (0..16).find_map(|i| click(page.list.center().x, page.list.top() + 40.0 + i as f32 * 12.0, |ui| library(ui, &scene).action));
+        assert_eq!(found, Some(Action::Demo));
+        assert_eq!(click(700.0, 500.0, |ui| now_playing(ui, &scene)), None);
+        assert_eq!(click(346.0, 704.0, |ui| bar(ui, &scene)), Some(Action::Toggle));
     }
 }

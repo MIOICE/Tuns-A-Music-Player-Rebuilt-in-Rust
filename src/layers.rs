@@ -75,13 +75,6 @@ impl Layer {
         Self { ctx, renderer: egui_wgpu::Renderer::new(device, FORMAT, options), drawn: None, cursor: CursorIcon::Default, platform: None }
     }
 
-    /// 不管有没有变化都画，宣传片的字幕用
-    #[cfg(feature = "film")]
-    pub fn always(&mut self, gpu: (&Device, &Queue), target: &TextureView, input: RawInput, size: [u32; 2], show: impl FnMut(&mut egui::Ui)) {
-        let output = self.ctx.run_ui(input, show);
-        self.paint(gpu.0, gpu.1, target, output, size);
-    }
-
     /// 内容或鼠标有变化时才运行 `show` 并重画
     fn update(
         &mut self,
@@ -247,7 +240,7 @@ impl Layers {
                 }
             }
         }
-        let mut motion = vec![k, style, taps, view.cover.value, view.controls.icon.value, view.words.value];
+        let mut motion = vec![k, style, taps, view.cover.value, view.controls.icon.value, view.words.value, view.maximized as u8 as f32];
         if style > 0.0 {
             let progress = (view.progress * 1200.0).round();
             motion.extend([beat, progress, view.grip, view.hover.unwrap_or(-1.0), view.label_shown(player) as u8 as f32]);

@@ -1,18 +1,15 @@
-//! Tuns：连接 Apple Music 的播放器，像素和磨砂两种风格
+//! Tuns：Windows 本地音乐播放器，像素和磨砂两种风格
 //!
 //! 操作：点横幅或播放条右侧的箭头展开“正在播放”，Esc 返回；
 //! 拖动底部波形跳转，空格播放/暂停，← → 快退/快进 5 秒，S 切换风格，
-//! L 开关歌词，M 换播放模式，⌘F 搜索，1~5 或 ↑ ↓ 切换氛围（换歌后恢复为跟随封面）
+//! L 开关歌词，M 换播放模式，Ctrl+F 搜索，1~5 或 ↑ ↓ 切换氛围（换歌后恢复为跟随封面）
 //!
-//! `--demo` 用演示数据，不连接 Apple Music；`--shots` 只存截图
+//! `--demo` 用演示数据；`--shots` 只存截图
 
-mod apple;
 mod browse;
 mod controls;
 mod covers;
 mod digits;
-#[cfg(feature = "film")]
-mod film;
 mod geometry;
 mod graph;
 mod layers;
@@ -30,7 +27,7 @@ mod ui;
 mod view;
 mod world;
 
-use geometry::Geometry;
+use geometry::{Geometry, TOP, WIN_BTN};
 use layers::{Inputs, Outcome};
 use mood::MOODS;
 use renderer::Renderer;
@@ -46,35 +43,25 @@ use winit::{
     event::{ElementState, MouseButton, WindowEvent},
     event_loop::{ActiveEventLoop, ControlFlow, EventLoop},
     keyboard::{Key, NamedKey},
-    window::{CursorIcon, Window, WindowId},
+    window::{CursorIcon, Icon, ResizeDirection, Window, WindowId},
 };
 
 const IDLE_FRAME: Duration = Duration::from_millis(83); // 场景按 12 帧/秒跳动，平时画这么多就够，省电
 const RAIN_FRAME: Duration = Duration::from_millis(33); // 雨丝要快一些
 const FAST_FRAME: Duration = Duration::from_millis(8); // 过渡和拖动时跟上屏幕刷新率
+const RESIZE_EDGE: f32 = 6.0; // 无边框窗口四周可拖动缩放的边缘宽度（逻辑像素）
 
 fn main() {
-    #[cfg(feature = "film")]
-    if std::env::args().any(|arg| arg == "--film") {
-        settings::adopt_old_files();
-        return film::shoot();
-    }
     if std::env::args().any(|arg| arg == "--shots") {
         shots::save_all("shots");
         return;
     }
     settings::log_crashes();
-    settings::adopt_old_files();
     let demo = std::env::args().any(|arg| arg == "--demo");
     let settings = if demo { Settings::default() } else { Settings::load() };
     let mut world = if demo { World::demo() } else { World::idle() };
-    if settings.connected {
-        world.connect();
-    }
     world.book.enabled = settings.lyrics;
     world.player.mode = settings.mode;
-    world.player.hint = settings.playlist.clone();
-    keep_awake();
     let event_loop = EventLoop::new().expect("无法创建事件循环");
     event_loop.run_app(&mut App::new(world, settings, demo)).expect("程序异常退出");
 }
@@ -97,9 +84,12 @@ struct App {
     demo: bool,
     /// 正在搜索框里打字，快捷键暂停
     typing: bool,
-    command: bool,
+    ctrl: bool,
+    closing: bool,
     /// 鼠标在窗口里的位置（物理像素）
     mouse: (f32, f32),
+    /// 上次点击顶部拖动栏的时间和位置，用来识别双击最大化
+    last_title_click: Option<(Instant, (f32, f32))>,
     last_frame: Instant,
     last_tick: Instant,
     next_frame: Instant,
@@ -112,7 +102,22 @@ impl App {
         let now = Instant::now();
         let mut view = View::new();
         view.start_frosted(settings.frosted);
-        Self { screen: None, world, view, settings, demo, typing: false, command: false, mouse: (0.0, 0.0), last_frame: now, last_tick: now, next_frame: now, awake: true }
+        Self {
+            screen: None,
+            world,
+            view,
+            settings,
+            demo,
+            typing: false,
+            ctrl: false,
+            closing: false,
+            mouse: (0.0, 0.0),
+            last_title_click: None,
+            last_frame: now,
+            last_tick: now,
+            next_frame: now,
+            awake: true,
+        }
     }
 
     fn redraw(&mut self) {
@@ -136,10 +141,12 @@ impl App {
             // 输入法、剪贴板等
             screen.inputs[0].handle_platform_output(&screen.window, platform);
         }
-        screen.window.set_cursor(match (self.view.dragging, self.view.hover, outcome.cursor) {
-            (true, ..) => CursorIcon::Grabbing,
-            (_, Some(_), _) => CursorIcon::Grab,
-            (.., egui::CursorIcon::PointingHand) => CursorIcon::Pointer,
+        let edge = screen.resize_dir(self.mouse, self.view.maximized).map(resize_cursor);
+        screen.window.set_cursor(match (edge, self.view.dragging, self.view.hover, outcome.cursor) {
+            (Some(icon), ..) => icon,
+            (None, true, ..) => CursorIcon::Grabbing,
+            (None, _, Some(_), _) => CursorIcon::Grab,
+            (None, .., egui::CursorIcon::PointingHand) => CursorIcon::Pointer,
             _ => CursorIcon::Default,
         });
         if let Some(action) = outcome.action {
@@ -160,19 +167,36 @@ impl App {
         match action {
             Action::Play(playlist, _) => {
                 let id = self.world.library.playlists.get(playlist).map(|list| list.id.clone());
-                self.world.player.hint = id.clone();
                 self.remember(|settings| settings.playlist = id);
             }
             Action::Mode(mode) => self.remember(|settings| settings.mode = mode),
             Action::Frosted(frosted) => self.remember(|settings| settings.frosted = frosted),
             Action::Lyrics(on) => self.remember(|settings| settings.lyrics = on),
-            Action::Connect => {
-                self.world.connect();
-                self.remember(|settings| settings.connected = true);
+            Action::Demo => {
+                let frosted = self.view.frosted();
+                let maximized = self.view.maximized;
+                self.world = World::demo();
+                self.view = View::new();
+                self.view.start_frosted(frosted);
+                self.view.maximized = maximized;
+                self.demo = true;
             }
-            Action::OpenMusic => open(&["-a", "Music"]),
-            Action::OpenPrivacy => open(&["x-apple.systempreferences:com.apple.preference.security?Privacy_Automation"]),
+            Action::Minimize => {
+                if let Some(screen) = &self.screen {
+                    screen.window.set_minimized(true);
+                }
+            }
+            Action::Maximize => self.toggle_maximize(),
+            Action::Close => self.closing = true,
             _ => {}
+        }
+    }
+
+    fn toggle_maximize(&mut self) {
+        if let Some(screen) = &self.screen {
+            let next = !screen.window.is_maximized();
+            screen.window.set_maximized(next);
+            self.view.maximized = next;
         }
     }
 
@@ -187,10 +211,32 @@ impl App {
         }
     }
 
-    fn mouse_button(&mut self, pressed: bool) {
-        if self.view.dragging && !pressed {
-            self.world.player.settle(); // 松手时才真正跳转
+    /// 命中无边框窗口的缩放边缘或顶部拖动区时由窗口自己处理，返回 true
+    fn handle_window_chrome(&mut self) -> bool {
+        let Some(screen) = &self.screen else { return false };
+        if let Some(dir) = screen.resize_dir(self.mouse, self.view.maximized) {
+            let _ = screen.window.drag_resize_window(dir);
+            return true;
         }
+        if screen.in_drag_bar(self.mouse) {
+            let now = Instant::now();
+            let double = self.last_title_click.is_some_and(|(t, p)| {
+                now.duration_since(t) < Duration::from_millis(400)
+                    && (p.0 - self.mouse.0).hypot(p.1 - self.mouse.1) < 8.0
+            });
+            if double {
+                self.last_title_click = None;
+                self.toggle_maximize();
+            } else {
+                self.last_title_click = Some((now, self.mouse));
+                let _ = screen.window.drag_window();
+            }
+            return true;
+        }
+        false
+    }
+
+    fn mouse_button(&mut self, pressed: bool) {
         self.view.dragging = pressed && self.view.hover.is_some() && !self.world.player.queue.is_empty();
         if let (true, Some(x)) = (self.view.dragging, self.view.hover) {
             self.world.player.scrub(timeline::progress_at(x));
@@ -198,8 +244,8 @@ impl App {
     }
 
     fn key(&mut self, key: Key<&str>, repeat: bool) {
-        if self.command {
-            if key == Key::Character("f") {
+        if self.ctrl {
+            if matches!(key, Key::Character("f" | "F")) {
                 self.view.set_expanded(false);
                 self.view.find = true;
             }
@@ -233,17 +279,16 @@ impl App {
 
 impl Screen {
     fn new(event_loop: &ActiveEventLoop) -> Self {
-        let attributes = Window::default_attributes()
+        let mut attributes = Window::default_attributes()
             .with_title("Tuns")
+            .with_decorations(false)
             .with_inner_size(LogicalSize::new(1220, 780))
             .with_min_inner_size(LogicalSize::new(1160, 680));
-        // 标题栏透明，磨砂背景一直铺到窗口顶部
-        #[cfg(target_os = "macos")]
-        let attributes = {
-            use winit::platform::macos::WindowAttributesExtMacOS;
-            attributes.with_titlebar_transparent(true).with_title_hidden(true).with_fullsize_content_view(true)
-        };
+        if let Some(icon) = window_icon() {
+            attributes = attributes.with_window_icon(Some(icon));
+        }
         let window = Arc::new(event_loop.create_window(attributes).expect("无法创建窗口"));
+        round_windows_corners(&window);
 
         let instance = Instance::new(InstanceDescriptor::new_without_display_handle());
         let surface = instance.create_surface(window.clone()).expect("无法创建画面");
@@ -271,6 +316,36 @@ impl Screen {
 
     fn geometry(&self, view: &View) -> Geometry {
         Geometry::new(self.config.width, self.config.height, self.window.scale_factor() as f32, view.expand.value)
+    }
+
+    fn resize_dir(&self, (x, y): (f32, f32), maximized: bool) -> Option<ResizeDirection> {
+        if maximized {
+            return None;
+        }
+        let dpi = self.window.scale_factor() as f32;
+        let edge = RESIZE_EDGE * dpi;
+        let (w, h) = (self.config.width as f32, self.config.height as f32);
+        let left = x < edge;
+        let right = x > w - edge;
+        let top = y < edge;
+        let bottom = y > h - edge;
+        match (left, right, top, bottom) {
+            (true, _, true, _) => Some(ResizeDirection::NorthWest),
+            (_, true, true, _) => Some(ResizeDirection::NorthEast),
+            (true, _, _, true) => Some(ResizeDirection::SouthWest),
+            (_, true, _, true) => Some(ResizeDirection::SouthEast),
+            (true, ..) => Some(ResizeDirection::West),
+            (_, true, ..) => Some(ResizeDirection::East),
+            (_, _, true, _) => Some(ResizeDirection::North),
+            (_, _, _, true) => Some(ResizeDirection::South),
+            _ => None,
+        }
+    }
+
+    fn in_drag_bar(&self, (x, y): (f32, f32)) -> bool {
+        let dpi = self.window.scale_factor() as f32;
+        let buttons_left = self.config.width as f32 - WIN_BTN * 3.0 * dpi;
+        y < TOP * dpi && x < buttons_left
     }
 
     fn resize(&mut self, width: u32, height: u32) {
@@ -312,6 +387,11 @@ impl ApplicationHandler for App {
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
         self.awake |= !matches!(event, WindowEvent::RedrawRequested);
+        if matches!(event, WindowEvent::MouseInput { state: ElementState::Pressed, button: MouseButton::Left, .. })
+            && self.handle_window_chrome()
+        {
+            return;
+        }
         // 键盘只在搜索框里打字时交给 egui，其余事件都给
         let keyboard = matches!(event, WindowEvent::KeyboardInput { .. } | WindowEvent::Ime(_));
         if let Some(screen) = &mut self.screen
@@ -326,11 +406,17 @@ impl ApplicationHandler for App {
             WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::Resized(size) => {
                 if let Some(screen) = &mut self.screen {
+                    self.view.maximized = screen.window.is_maximized();
                     screen.resize(size.width, size.height);
                     screen.window.request_redraw();
                 }
             }
-            WindowEvent::RedrawRequested => self.redraw(),
+            WindowEvent::RedrawRequested => {
+                self.redraw();
+                if self.closing {
+                    event_loop.exit();
+                }
+            }
             WindowEvent::CursorMoved { position, .. } => self.mouse_moved(position),
             WindowEvent::MouseInput { state, button: MouseButton::Left, .. } => {
                 self.mouse_button(state == ElementState::Pressed)
@@ -338,7 +424,7 @@ impl ApplicationHandler for App {
             WindowEvent::CursorLeft { .. } => self.view.hover = None,
             // 切到别的程序时，可能收不到松开鼠标的通知
             WindowEvent::Focused(false) => self.mouse_button(false),
-            WindowEvent::ModifiersChanged(modifiers) => self.command = modifiers.state().super_key(),
+            WindowEvent::ModifiersChanged(modifiers) => self.ctrl = modifiers.state().control_key(),
             WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
                 self.key(event.logical_key.as_ref(), event.repeat)
             }
@@ -348,6 +434,10 @@ impl ApplicationHandler for App {
 
     /// 事件处理完后调用：到点就请求重绘，否则睡到下一帧
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if self.closing {
+            event_loop.exit();
+            return;
+        }
         let now = Instant::now();
         let fast = self.awake
             || self.view.busy()
@@ -375,7 +465,7 @@ impl ApplicationHandler for App {
     }
 }
 
-/// 用户的操作如何改变播放状态和画面。宣传片里的虚拟鼠标也走这里
+/// 用户的操作如何改变播放状态和画面
 fn perform(world: &mut World, view: &mut View, action: &Action) {
     let World { library, player, .. } = world;
     match *action {
@@ -404,27 +494,46 @@ fn perform(world: &mut World, view: &mut View, action: &Action) {
                 view.set_expanded(true); // 歌词在播放页里
             }
         }
-        Action::Connect | Action::OpenMusic | Action::OpenPrivacy => {}
+        Action::Demo | Action::Minimize | Action::Maximize | Action::Close => {}
     }
     if let Some(tap) = ui::tap(action) {
         view.controls.tap(tap);
     }
 }
 
-/// 用系统的 open 命令打开程序或设置页
-fn open(args: &[&str]) {
-    let _ = std::process::Command::new("/usr/bin/open").args(args).spawn();
+fn resize_cursor(dir: ResizeDirection) -> CursorIcon {
+    match dir {
+        ResizeDirection::East | ResizeDirection::West => CursorIcon::EwResize,
+        ResizeDirection::North | ResizeDirection::South => CursorIcon::NsResize,
+        ResizeDirection::NorthWest | ResizeDirection::SouthEast => CursorIcon::NwseResize,
+        ResizeDirection::NorthEast | ResizeDirection::SouthWest => CursorIcon::NeswResize,
+    }
 }
 
-/// 窗口被遮住时，macOS 会让程序“打盹”，计时就不准了，接歌会晚。
-/// 这里声明正在做用户需要的事；不影响电脑自己睡眠
-fn keep_awake() {
-    #[cfg(target_os = "macos")]
+/// 用项目自带的像素猫图标作为窗口与任务栏图标
+fn window_icon() -> Option<Icon> {
+    let image = image::load_from_memory(include_bytes!("../assets/icon.png")).ok()?.to_rgba8();
+    let small = image::imageops::resize(&image, 64, 64, image::imageops::FilterType::Nearest);
+    Icon::from_rgba(small.into_raw(), 64, 64).ok()
+}
+
+/// 在 Windows 11 上给无边框窗口开启原生圆角和阴影
+fn round_windows_corners(window: &Window) {
+    #[cfg(target_os = "windows")]
     {
-        use objc2_foundation::{NSActivityOptions, NSProcessInfo, NSString};
-        let reason = NSString::from_str("按播放队列准时接上下一首歌");
-        let activity = NSProcessInfo::processInfo()
-            .beginActivityWithOptions_reason(NSActivityOptions::UserInitiatedAllowingIdleSystemSleep, &reason);
-        std::mem::forget(activity); // 一直保持到程序退出
+        use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        #[link(name = "dwmapi")]
+        unsafe extern "system" {
+            fn DwmSetWindowAttribute(hwnd: isize, attr: u32, value: *const u32, size: u32) -> i32;
+        }
+        const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
+        const DWMWCP_ROUND: u32 = 2;
+        if let Ok(handle) = window.window_handle()
+            && let RawWindowHandle::Win32(win32) = handle.as_raw()
+        {
+            unsafe {
+                DwmSetWindowAttribute(win32.hwnd.get(), DWMWA_WINDOW_CORNER_PREFERENCE, &DWMWCP_ROUND, 4);
+            }
+        }
     }
 }

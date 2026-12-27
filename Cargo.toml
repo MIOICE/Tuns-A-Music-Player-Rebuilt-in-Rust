@@ -3,12 +3,9 @@ name = "tuns"
 version = "0.1.0"
 edition = "2024"
 
-[features]
-# 宣传片摄影棚，平时不编进软件：sh scripts/film.sh
-film = []
-
 [dependencies]
 bytemuck = { version = "1.25.2", features = ["derive"] }
+dirs = "6"
 egui = "0.38"
 egui-wgpu = "0.38"
 egui-winit = "0.38"
@@ -34,5 +31,3 @@ opt-level = 1
 [profile.dev.package."*"]
 opt-level = 2
 
-[target.'cfg(target_os = "macos")'.dependencies]
-objc2-foundation = { version = "0.3", features = ["NSProcessInfo", "NSString"] }

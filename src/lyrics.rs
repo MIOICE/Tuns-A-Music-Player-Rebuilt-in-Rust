@@ -1,4 +1,4 @@
-//! 歌词。Apple Music 不对外提供歌词，所以向公开的歌词库 LRCLIB 查询。
+//! 歌词：向公开的歌词库 LRCLIB 查询，并缓存在本地。
 //!
 //! 查询会把歌名、歌手、专辑和时长发给 lrclib.net，因此默认关闭，
 //! 用户打开开关后才联网，而且只查正在播放的那一首。
@@ -245,8 +245,7 @@ fn parse(text: &str) -> Vec<Line> {
 fn cache_path(key: &Key) -> Option<PathBuf> {
     let mut hasher = DefaultHasher::new();
     key.hash(&mut hasher);
-    let home = PathBuf::from(std::env::var_os("HOME")?);
-    Some(home.join(format!("Library/Caches/tuns/lyrics/{:016x}.json", hasher.finish())))
+    Some(dirs::cache_dir()?.join("tuns").join("cache").join("lyrics").join(format!("{:016x}.json", hasher.finish())))
 }
 
 #[cfg(test)]

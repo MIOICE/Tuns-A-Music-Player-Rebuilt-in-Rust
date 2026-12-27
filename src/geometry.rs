@@ -10,6 +10,8 @@ pub const CANVAS: [u32; 2] = [640, 400];
 pub const ORIGIN: [f32; 2] = [130.0, 80.0];
 
 const GAP: f32 = 12.0;
+pub const TOP: f32 = 34.0;
+pub const WIN_BTN: f32 = 42.0;
 const BAR: f32 = 84.0;
 const SIDEBAR: [f32; 2] = [204.0, 262.0]; // 歌单页 / 正在播放页的侧栏宽度
 pub const BANNER: f32 = 256.0;
@@ -58,7 +60,8 @@ impl Geometry {
         let bar = Area { x: gap, y: h - gap - BAR * dpi, w: w - gap * 2.0, h: BAR * dpi };
 
         let left = (mix(SIDEBAR[0], SIDEBAR[1], k) * dpi).round();
-        let panel = Area { x: left, y: gap, w: w - gap - left, h: bar.y - gap * 2.0 };
+        let top = TOP * dpi;
+        let panel = Area { x: left, y: top, w: w - gap - left, h: bar.y - gap - top };
 
         // 放大到刚好能铺满整个面板
         let widest = w - gap - SIDEBAR[0] * dpi;
