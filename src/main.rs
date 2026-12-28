@@ -1,15 +1,17 @@
-//! Tuns：Windows 本地音乐播放器，像素和磨砂两种风格
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+//! Tuns：Windows 网易云音乐播放器，像素和磨砂两种风格
 //!
 //! 操作：点横幅或播放条右侧的箭头展开“正在播放”，Esc 返回；
 //! 拖动底部波形跳转，空格播放/暂停，← → 快退/快进 5 秒，S 切换风格，
-//! L 开关歌词，M 换播放模式，Ctrl+F 搜索，1~5 或 ↑ ↓ 切换氛围（换歌后恢复为跟随封面）
+//! L 开关歌词，M 换播放模式，Ctrl+F 搜索（回车搜全站），1~5 或 ↑ ↓ 切换氛围（换歌后恢复为跟随封面）
 //!
-//! `--demo` 用演示数据；`--shots` 只存截图
+//! 默认连接网易云（应用内扫码登录）；`--demo` 用离线演示数据；`--shots` 只存截图
 
 mod browse;
 mod controls;
 mod covers;
 mod digits;
+mod engine;
 mod geometry;
 mod graph;
 mod layers;
@@ -17,6 +19,7 @@ mod library;
 mod lyrics;
 mod mood;
 mod motion;
+mod netease;
 mod overlay;
 mod player;
 mod renderer;
@@ -39,7 +42,7 @@ use world::World;
 use wgpu::{CurrentSurfaceTexture, Instance, InstanceDescriptor, RequestAdapterOptions, Surface, SurfaceConfiguration};
 use winit::{
     application::ApplicationHandler,
-    dpi::{LogicalSize, PhysicalPosition},
+    dpi::{LogicalSize, PhysicalPosition, PhysicalSize},
     event::{ElementState, MouseButton, WindowEvent},
     event_loop::{ActiveEventLoop, ControlFlow, EventLoop},
     keyboard::{Key, NamedKey},
@@ -52,6 +55,7 @@ const FAST_FRAME: Duration = Duration::from_millis(8); // 过渡和拖动时跟�
 const RESIZE_EDGE: f32 = 6.0; // 无边框窗口四周可拖动缩放的边缘宽度（逻辑像素）
 
 fn main() {
+    set_app_user_model_id();
     if std::env::args().any(|arg| arg == "--shots") {
         shots::save_all("shots");
         return;
@@ -59,7 +63,7 @@ fn main() {
     settings::log_crashes();
     let demo = std::env::args().any(|arg| arg == "--demo");
     let settings = if demo { Settings::default() } else { Settings::load() };
-    let mut world = if demo { World::demo() } else { World::idle() };
+    let mut world = if demo { World::demo() } else { World::netease(settings.quality) };
     world.book.enabled = settings.lyrics;
     world.player.mode = settings.mode;
     let event_loop = EventLoop::new().expect("无法创建事件循环");
@@ -172,6 +176,10 @@ impl App {
             Action::Mode(mode) => self.remember(|settings| settings.mode = mode),
             Action::Frosted(frosted) => self.remember(|settings| settings.frosted = frosted),
             Action::Lyrics(on) => self.remember(|settings| settings.lyrics = on),
+            Action::Quality(quality) => {
+                self.world.set_quality(quality);
+                self.remember(|settings| settings.quality = quality);
+            }
             Action::Demo => {
                 let frosted = self.view.frosted();
                 let maximized = self.view.maximized;
@@ -180,6 +188,25 @@ impl App {
                 self.view.start_frosted(frosted);
                 self.view.maximized = maximized;
                 self.demo = true;
+            }
+            Action::ConnectNetease => {
+                let frosted = self.view.frosted();
+                let maximized = self.view.maximized;
+                self.settings = Settings::load();
+                let mut world = World::netease(self.settings.quality);
+                world.book.enabled = self.settings.lyrics;
+                world.player.mode = self.settings.mode;
+                self.world = world;
+                self.view = View::new();
+                self.view.start_frosted(frosted);
+                self.view.maximized = maximized;
+                self.demo = false;
+            }
+            Action::RetryQr => self.world.retry_qr(),
+            Action::Refresh => self.world.refresh(),
+            Action::Logout => {
+                self.world.logout();
+                self.view.browse = browse::Browse::new();
             }
             Action::Minimize => {
                 if let Some(screen) = &self.screen {
@@ -237,6 +264,9 @@ impl App {
     }
 
     fn mouse_button(&mut self, pressed: bool) {
+        if self.view.dragging && !pressed {
+            self.world.player.settle(); // 松手时才真正让音频引擎跳转
+        }
         self.view.dragging = pressed && self.view.hover.is_some() && !self.world.player.queue.is_empty();
         if let (true, Some(x)) = (self.view.dragging, self.view.hover) {
             self.world.player.scrub(timeline::progress_at(x));
@@ -282,13 +312,23 @@ impl Screen {
         let mut attributes = Window::default_attributes()
             .with_title("Tuns")
             .with_decorations(false)
+            .with_visible(false)
             .with_inner_size(LogicalSize::new(1220, 780))
             .with_min_inner_size(LogicalSize::new(1160, 680));
-        if let Some(icon) = window_icon() {
-            attributes = attributes.with_window_icon(Some(icon));
+        #[cfg(target_os = "windows")]
+        {
+            use winit::platform::windows::{IconExtWindows, WindowAttributesExtWindows};
+            if let Ok(icon) = Icon::from_resource(1, Some(PhysicalSize::new(32, 32))) {
+                attributes = attributes.with_window_icon(Some(icon));
+            }
+            if let Ok(icon) = Icon::from_resource(1, Some(PhysicalSize::new(48, 48))) {
+                attributes = attributes.with_taskbar_icon(Some(icon));
+            }
         }
         let window = Arc::new(event_loop.create_window(attributes).expect("无法创建窗口"));
-        round_windows_corners(&window);
+        apply_windows_chrome(&window);
+        // 先把窗口类大/小图标和圆角全部设好再显示，避免 Win11 任务栏在首帧就锁死默认白板图标
+        window.set_visible(true);
 
         let instance = Instance::new(InstanceDescriptor::new_without_display_handle());
         let surface = instance.create_surface(window.clone()).expect("无法创建画面");
@@ -447,7 +487,7 @@ impl ApplicationHandler for App {
             self.next_frame = self.next_frame.min(now + FAST_FRAME);
         }
         if now >= self.next_frame {
-            // 播放队列在这里推进，不依赖画面：窗口被遮住、不重画时也要准时接歌
+            // 播放队列和网易云/音频事件在这里推进，不依赖画面
             self.world.tick((now - self.last_tick).as_secs_f32(), self.view.dragging);
             self.last_tick = now;
             self.awake = false;
@@ -467,34 +507,49 @@ impl ApplicationHandler for App {
 
 /// 用户的操作如何改变播放状态和画面
 fn perform(world: &mut World, view: &mut View, action: &Action) {
-    let World { library, player, .. } = world;
-    match *action {
-        Action::Play(playlist, index) => player.play(library, playlist, index),
+    match action {
+        Action::Play(playlist, index) => world.player.play(&world.library, *playlist, *index),
+        Action::PlaySongs(songs, index) => world.player.play_songs(&world.library, songs, *index),
         Action::Jump(index) => {
-            player.jump(library, index);
+            world.player.jump(&world.library, *index);
             view.graph.home();
         }
-        Action::PlayNext(song) => player.play_next(library, song),
-        Action::PlayLater(song) => player.play_later(library, song),
-        Action::Remove(index) => player.remove(index),
-        Action::Mode(mode) => player.set_mode(mode),
-        Action::Scroll(by) => view.graph.scroll(by),
+        Action::PlayNext(song) => world.player.play_next(&world.library, *song),
+        Action::PlayLater(song) => world.player.play_later(&world.library, *song),
+        Action::Remove(index) => world.player.remove(*index),
+        Action::Mode(mode) => world.player.set_mode(*mode),
+        Action::Scroll(by) => view.graph.scroll(*by),
         Action::Home => view.graph.home(),
-        Action::Open(playlist) => view.browse.open(library, playlist),
-        Action::Search(ref query) => view.browse.search(library, query.clone()),
-        Action::Toggle => player.toggle(),
-        Action::Next => player.next(library),
-        Action::Previous => player.previous(library),
-        Action::Expand(expanded) => view.set_expanded(expanded),
-        Action::Like(song) => world.like(song),
-        Action::Frosted(frosted) => view.set_frosted(frosted),
+        Action::Open(playlist) => {
+            view.browse.open(&world.library, *playlist);
+            world.ensure_playlist_loaded(*playlist);
+        }
+        Action::Search(query) => view.browse.search(&world.library, query.clone()),
+        Action::CloudSearch(query) => {
+            world.cloud_search(query.clone());
+            view.browse.cloud(&world.library, query.clone());
+        }
+        Action::Toggle => world.player.toggle(),
+        Action::Next => world.player.next(&world.library),
+        Action::Previous => world.player.previous(&world.library),
+        Action::Expand(expanded) => view.set_expanded(*expanded),
+        Action::Like(song) => world.like(*song),
+        Action::Frosted(frosted) => view.set_frosted(*frosted),
         Action::Lyrics(on) => {
-            world.book.enabled = on;
-            if on {
+            world.book.enabled = *on;
+            if *on {
                 view.set_expanded(true); // 歌词在播放页里
             }
         }
-        Action::Demo | Action::Minimize | Action::Maximize | Action::Close => {}
+        Action::Demo
+        | Action::ConnectNetease
+        | Action::RetryQr
+        | Action::Refresh
+        | Action::Logout
+        | Action::Quality(_)
+        | Action::Minimize
+        | Action::Maximize
+        | Action::Close => {}
     }
     if let Some(tap) = ui::tap(action) {
         view.controls.tap(tap);
@@ -510,15 +565,23 @@ fn resize_cursor(dir: ResizeDirection) -> CursorIcon {
     }
 }
 
-/// 用项目自带的像素猫图标作为窗口与任务栏图标
-fn window_icon() -> Option<Icon> {
-    let image = image::load_from_memory(include_bytes!("../assets/icon.png")).ok()?.to_rgba8();
-    let small = image::imageops::resize(&image, 64, 64, image::imageops::FilterType::Nearest);
-    Icon::from_rgba(small.into_raw(), 64, 64).ok()
+/// 为进程设置独立的 AppUserModelID，避免 Win11 任务栏沿用通用占位图标缓存
+fn set_app_user_model_id() {
+    #[cfg(target_os = "windows")]
+    {
+        #[link(name = "shell32")]
+        unsafe extern "system" {
+            fn SetCurrentProcessExplicitAppUserModelID(app_id: *const u16) -> i32;
+        }
+        let id: Vec<u16> = "MIOICE.Tuns.MusicPlayer".encode_utf16().chain(std::iter::once(0)).collect();
+        unsafe {
+            SetCurrentProcessExplicitAppUserModelID(id.as_ptr());
+        }
+    }
 }
 
-/// 在 Windows 11 上给无边框窗口开启原生圆角和阴影
-fn round_windows_corners(window: &Window) {
+/// 在 Windows 11 上给无边框窗口开启原生圆角，并同步设置窗口类的大/小图标保证任务栏与 Alt+Tab 正常显示
+fn apply_windows_chrome(window: &Window) {
     #[cfg(target_os = "windows")]
     {
         use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -526,13 +589,45 @@ fn round_windows_corners(window: &Window) {
         unsafe extern "system" {
             fn DwmSetWindowAttribute(hwnd: isize, attr: u32, value: *const u32, size: u32) -> i32;
         }
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetModuleHandleW(name: *const u16) -> isize;
+        }
+        #[link(name = "user32")]
+        unsafe extern "system" {
+            fn LoadImageW(hinst: isize, name: usize, kind: u32, cx: i32, cy: i32, flags: u32) -> isize;
+            fn SetClassLongPtrW(hwnd: isize, index: i32, new_long: isize) -> isize;
+            fn SendMessageW(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> isize;
+            fn GetSystemMetrics(index: i32) -> i32;
+        }
         const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
         const DWMWCP_ROUND: u32 = 2;
+        const IMAGE_ICON: u32 = 1;
+        const LR_SHARED: u32 = 0x8000;
+        const GCLP_HICON: i32 = -14;
+        const GCLP_HICONSM: i32 = -34;
+        const WM_SETICON: u32 = 0x0080;
+        const SM_CXICON: i32 = 11;
+        const SM_CYICON: i32 = 12;
+        const SM_CXSMICON: i32 = 49;
+        const SM_CYSMICON: i32 = 50;
         if let Ok(handle) = window.window_handle()
             && let RawWindowHandle::Win32(win32) = handle.as_raw()
         {
+            let hwnd = win32.hwnd.get();
             unsafe {
-                DwmSetWindowAttribute(win32.hwnd.get(), DWMWA_WINDOW_CORNER_PREFERENCE, &DWMWCP_ROUND, 4);
+                DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &DWMWCP_ROUND, 4);
+                let hinst = GetModuleHandleW(std::ptr::null());
+                let big = LoadImageW(hinst, 1, IMAGE_ICON, GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON), LR_SHARED);
+                let small = LoadImageW(hinst, 1, IMAGE_ICON, GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_SHARED);
+                if big != 0 {
+                    SetClassLongPtrW(hwnd, GCLP_HICON, big);
+                    SendMessageW(hwnd, WM_SETICON, 1, big);
+                }
+                if small != 0 {
+                    SetClassLongPtrW(hwnd, GCLP_HICONSM, small);
+                    SendMessageW(hwnd, WM_SETICON, 0, small);
+                }
             }
         }
     }

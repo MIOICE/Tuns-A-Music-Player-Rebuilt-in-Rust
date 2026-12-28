@@ -1,9 +1,6 @@
-//! 歌词：向公开的歌词库 LRCLIB 查询，并缓存在本地。
-//!
-//! 查询会把歌名、歌手、专辑和时长发给 lrclib.net，因此默认关闭，
-//! 用户打开开关后才联网，而且只查正在播放的那一首。
+//! 歌词：优先读取网易云原生同步歌词并缓存，找不到时回退到公开歌词库 LRCLIB。
 
-use crate::library::Song;
+use crate::{library::Song, netease::Session};
 use serde_json::Value;
 use std::{
     collections::hash_map::DefaultHasher,
@@ -78,9 +75,10 @@ pub struct Book {
 
 type Answer = (Key, Lyrics);
 
-/// 查询歌词需要的全部信息，也只会发出这些
+/// 查询歌词需要的全部信息
 #[derive(Clone, PartialEq, Hash)]
 struct Key {
+    db: i64,
     title: String,
     artist: String,
     album: String,
@@ -88,17 +86,17 @@ struct Key {
 }
 
 impl Book {
-    pub fn new(remote: bool) -> Self {
-        let remote = remote.then(|| {
+    pub fn new(session: Option<Session>) -> Self {
+        let remote = session.map(|session| {
             let (ask, asked) = channel::<Key>();
             let (tell, told) = channel();
             thread::spawn(move || {
                 while let Ok(mut key) = asked.recv() {
                     // 连续切歌时稍等一下，只查最后停下的那首
-                    while let Ok(newer) = asked.recv_timeout(Duration::from_millis(400)) {
+                    while let Ok(newer) = asked.recv_timeout(Duration::from_millis(300)) {
                         key = newer;
                     }
-                    let lyrics = find(&key);
+                    let lyrics = find(&session, &key);
                     if tell.send((key, lyrics)).is_err() {
                         return;
                     }
@@ -114,7 +112,7 @@ impl Book {
             (self.lyrics, self.song) = (Lyrics::Off, None);
             return;
         }
-        let key = song.map(|s| Key { title: s.title.clone(), artist: s.artist.clone(), album: s.album.clone(), seconds: s.seconds });
+        let key = song.map(|s| Key { db: s.db, title: s.title.clone(), artist: s.artist.clone(), album: s.album.clone(), seconds: s.seconds });
         if key != self.song {
             self.song = key.clone();
             self.lyrics = match (&self.remote, key) {
@@ -143,7 +141,28 @@ fn made_up(seconds: u32) -> Lyrics {
     Lyrics::Synced((0..count).map(|i| Line { at: i as f32 * 6.0, text: lines[i as usize % lines.len()].into() }).collect())
 }
 
-fn find(key: &Key) -> Lyrics {
+fn find(session: &Session, key: &Key) -> Lyrics {
+    // 1. 优先读网易云歌词缓存或直接查网易云
+    if key.db > 0 {
+        let ncm_cache = ncm_cache_path(key.db);
+        if let Some(saved) = ncm_cache.as_ref().and_then(|p| std::fs::read_to_string(p).ok()) {
+            return parse_ncm(&saved);
+        }
+        if let Ok(Some(text)) = session.lyric(key.db) {
+            let parsed = if text.is_empty() { Lyrics::Instrumental } else { parse_ncm(&text) };
+            if !matches!(parsed, Lyrics::Missing)
+                && let Some(path) = ncm_cache
+            {
+                let _ = path.parent().map(std::fs::create_dir_all);
+                let _ = std::fs::write(path, if text.is_empty() { "__INSTRUMENTAL__" } else { &text });
+            }
+            if !matches!(parsed, Lyrics::Missing) {
+                return parsed;
+            }
+        }
+    }
+
+    // 2. 网易云没查到时，回退到 LRCLIB
     let path = cache_path(key);
     if let Some(saved) = path.as_ref().and_then(|p| std::fs::read(p).ok()).and_then(|b| serde_json::from_slice(&b).ok()) {
         return read(&saved);
@@ -159,6 +178,22 @@ fn find(key: &Key) -> Lyrics {
         Ok(None) => Lyrics::Missing,
         Err(()) => Lyrics::Failed,
     }
+}
+
+fn parse_ncm(text: &str) -> Lyrics {
+    if text == "__INSTRUMENTAL__" {
+        return Lyrics::Instrumental;
+    }
+    let timed = parse(text);
+    if !timed.is_empty() {
+        return Lyrics::Synced(timed);
+    }
+    let plain: Vec<String> = text.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect();
+    if !plain.is_empty() { Lyrics::Plain(plain) } else { Lyrics::Missing }
+}
+
+fn ncm_cache_path(db: i64) -> Option<PathBuf> {
+    Some(dirs::cache_dir()?.join("tuns").join("cache").join("lyrics").join(format!("ncm_{db}.lrc")))
 }
 
 /// 先按完整信息精确查找，再放宽到歌名加歌手
@@ -286,7 +321,7 @@ mod tests {
     #[test]
     fn nothing_is_looked_up_while_the_switch_is_off() {
         let library = crate::library::Library::demo();
-        let mut book = Book::new(false);
+        let mut book = Book::new(None);
         book.tick(Some(&library.songs[0]));
         assert!(book.lyrics == Lyrics::Off && book.song.is_none());
         book.enabled = true;
@@ -301,7 +336,7 @@ mod tests {
     #[test]
     #[ignore]
     fn asks_the_real_server() {
-        let key = |title: &str, artist: &str| Key { title: title.into(), artist: artist.into(), album: String::new(), seconds: 0 };
+        let key = |title: &str, artist: &str| Key { db: 0, title: title.into(), artist: artist.into(), album: String::new(), seconds: 0 };
         let found = get("search", &[("track_name", "Twinkle Twinkle Little Star"), ("artist_name", "")]).unwrap().unwrap();
         let seconds = found[0]["duration"].as_f64().unwrap() as u32;
         let artist = found[0]["artistName"].as_str().unwrap().to_string();

@@ -5,18 +5,25 @@ use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Song {
-    /// 歌曲唯一编号；同一首歌在不同歌单里编号相同
+    /// 歌曲唯一编号（网易云 song id）；同一首歌在不同歌单里编号相同
     pub db: i64,
     pub title: String,
     pub artist: String,
     pub album: String,
     pub seconds: u32,
     pub liked: bool,
+    /// 专辑封面图链接（演示模式为 None，走程序生成的像素风景）
+    pub cover_url: Option<String>,
 }
 
 impl Song {
-    /// 同一张专辑共用封面
+    /// 同一张专辑共用封面；有真实封面链接时优先用链接做键，避免空专辑名撞车
     pub fn cover(&self) -> String {
+        if let Some(url) = &self.cover_url
+            && !url.is_empty()
+        {
+            return url.clone();
+        }
         format!("{}|{}", self.artist, self.album)
     }
 }
@@ -25,7 +32,7 @@ impl Song {
 pub struct Playlist {
     pub id: String,
     pub name: String,
-    /// 每一项是歌曲在 Library::songs 里的位置
+    /// 每一项是歌曲在 `Library::songs` 里的位置
     pub songs: Vec<usize>,
     pub loaded: bool,
 }
@@ -41,6 +48,10 @@ pub struct Library {
     pub songs: Vec<Song>,
     pub playlists: Vec<Playlist>,
     known: HashMap<i64, usize>,
+    /// 网易云全站搜索的状态与结果
+    pub cloud_query: String,
+    pub cloud_results: Vec<usize>,
+    pub cloud_loading: bool,
     /// 内容每变一次加一，界面据此决定要不要重画
     pub version: u32,
 }
@@ -74,14 +85,30 @@ impl Library {
         let songs = songs.into_iter().map(|song| self.add(song)).collect();
         if let Some(list) = self.playlists.iter_mut().find(|list| list.id == playlist) {
             (list.songs, list.loaded) = (songs, true);
+            self.version += 1;
         }
+    }
+
+    /// 记录全站搜索的结果
+    pub fn set_cloud_results(&mut self, query: String, songs: Vec<Song>) {
+        self.cloud_query = query;
+        self.cloud_results = songs.into_iter().map(|song| self.add(song)).collect();
+        self.cloud_loading = false;
+        self.version += 1;
+    }
+
+    pub fn begin_cloud_search(&mut self, query: String) {
+        self.cloud_query = query;
+        self.cloud_results.clear();
+        self.cloud_loading = true;
+        self.version += 1;
     }
 
     pub fn find(&self, playlist: &str) -> Option<usize> {
         self.playlists.iter().position(|list| list.id == playlist)
     }
 
-    /// 某首歌在哪个歌单的第几首（取封面、点收藏时要用）
+    /// 某首歌在哪个歌单的第几首
     pub fn locate(&self, song: usize) -> Option<(&str, usize)> {
         self.playlists.iter().find_map(|list| {
             let index = list.songs.iter().position(|&s| s == song)?;
@@ -91,30 +118,28 @@ impl Library {
 
     /// 在所有歌单里找歌，歌名最匹配的排前面。空格隔开的每个词都要出现
     pub fn search(&self, query: &str) -> Vec<usize> {
-        let query = fold(query);
-        let words: Vec<&str> = query.split_whitespace().collect();
+        let words: Vec<String> = query.split_whitespace().map(fold).collect();
+        if words.is_empty() {
+            return Vec::new();
+        }
         let mut seen = HashSet::new();
-        let mut found = Vec::new();
-        for &at in self.playlists.iter().flat_map(|list| &list.songs) {
-            if !seen.insert(at) {
+        let mut found: Vec<(u8, usize)> = Vec::new();
+        for &song in self.playlists.iter().flat_map(|list| &list.songs) {
+            if !seen.insert(song) {
                 continue;
             }
-            let song = &self.songs[at];
-            let [title, artist, album] = [&song.title, &song.artist, &song.album].map(|text| fold(text));
-            if words.iter().all(|word| [&title, &artist, &album].iter().any(|text| text.contains(word))) {
-                let rank = match () {
-                    _ if title.starts_with(query.trim()) => 0,
-                    _ if words.iter().all(|word| title.contains(word)) => 1,
-                    _ if words.iter().any(|word| artist.contains(word)) => 2,
-                    _ => 3,
-                };
-                found.push((rank, at));
+            let item = &self.songs[song];
+            let (title, artist, album) = (fold(&item.title), fold(&item.artist), fold(&item.album));
+            if words.iter().all(|word| title.contains(word) || artist.contains(word) || album.contains(word)) {
+                let rank = if title.starts_with(&words[0]) { 0 } else if title.contains(&words[0]) { 1 } else { 2 };
+                found.push((rank, song));
             }
         }
-        found.sort_by_key(|(rank, _)| *rank); // 同级保持歌单里的顺序
-        found.into_iter().map(|(_, at)| at).collect()
+        found.sort_by_key(|&(rank, _)| rank);
+        found.into_iter().map(|(_, song)| song).collect()
     }
 
+    /// 歌单总时长（分钟）
     pub fn minutes(&self, songs: &[usize]) -> u32 {
         songs.iter().map(|&song| self.songs[song].seconds).sum::<u32>() / 60
     }
@@ -138,6 +163,7 @@ impl Library {
             album: album.into(),
             seconds,
             liked: i % 4 == 1,
+            cover_url: None,
         };
         let songs: Vec<Song> = songs.into_iter().enumerate().map(song).collect();
         let lists: [(&str, &[usize]); 3] = [

@@ -1,4 +1,7 @@
 //! 播放队列和播放状态。
+//!
+//! 演示模式自己计时推进；网易云模式发出 `AudioOrder` 给内置音频引擎，
+//! 并根据引擎汇报的真实进度和播完事件校准与切歌。
 
 use crate::library::{Library, Song};
 
@@ -31,20 +34,30 @@ impl Mode {
     }
 }
 
+/// 发给内置音频引擎的指令
+#[derive(Debug, Clone, PartialEq)]
+pub enum AudioOrder {
+    Play(i64),
+    Pause,
+    Resume,
+    Seek(f32),
+    Stop,
+}
+
 /// 队列里的一项
 #[derive(Debug, Clone, PartialEq)]
 pub struct Item {
     /// 不会重复的编号，时间线靠它认出“同一项换了位置”
     pub id: u64,
     pub song: usize,
-    /// 在歌单里的位置（歌单编号、第几首）
+    /// 在歌单里的位置（歌单编号、第几首）；全站搜歌来的单曲为 None
     pub place: Option<(String, usize)>,
     /// 手动插进来的，时间线上会岔出分支
     pub inserted: bool,
 }
 
 pub struct Player {
-    /// 正在放的歌单
+    /// 正在放的歌单；全站搜索临时队列为 None
     pub playlist: Option<usize>,
     pub queue: Vec<Item>,
     /// 放到队列里第几首
@@ -60,6 +73,14 @@ pub struct Player {
     pub seconds: u32,
     /// 精确时长
     length: f32,
+    /// 是否由内置音频引擎真实发声（false = 演示模式）
+    pub audio: bool,
+    /// 正在缓冲音频
+    pub buffering: bool,
+    /// 当前播放的是否是 VIP 30 秒试听片段
+    pub trial: bool,
+    /// 待转发给音频引擎的操作
+    pub orders: Vec<AudioOrder>,
     /// 队列现在是不是打乱的
     mixed: bool,
     next_id: u64,
@@ -81,6 +102,10 @@ impl Default for Player {
             waveform: Vec::new(),
             seconds: 0,
             length: 0.0,
+            audio: false,
+            buffering: false,
+            trial: false,
+            orders: Vec::new(),
             mixed: false,
             next_id: 0,
             seed: seed | 1,
@@ -89,6 +114,11 @@ impl Default for Player {
 }
 
 impl Player {
+    /// 接真实音频引擎的播放器
+    pub fn with_audio() -> Self {
+        Self { audio: true, ..Default::default() }
+    }
+
     pub fn current(&self) -> Option<usize> {
         self.queue.get(self.index).map(|item| item.song)
     }
@@ -99,10 +129,17 @@ impl Player {
 
     fn load(&mut self, library: &Library) {
         self.position = 0.0;
+        self.trial = false;
         if let Some(song) = self.song(library) {
             self.seconds = song.seconds;
             self.length = song.seconds as f32;
             self.waveform = made_up_waveform(song.db as u32);
+        }
+    }
+
+    fn emit(&mut self, order: AudioOrder) {
+        if self.audio {
+            self.orders.push(order);
         }
     }
 
@@ -153,6 +190,26 @@ impl Player {
         self.start(library);
     }
 
+    /// 播放一组临时列表（如网易云全站搜索结果）里的第几首
+    pub fn play_songs(&mut self, library: &Library, songs: &[usize], index: usize) {
+        if index >= songs.len() {
+            return;
+        }
+        let waiting = self.waiting();
+        let mut queue: Vec<Item> = songs.iter().map(|&song| self.item(song, None, false)).collect();
+        let mut at = index;
+        let mixed = self.mode == Mode::Shuffle;
+        if mixed {
+            queue.swap(0, index);
+            self.shuffle(&mut queue[1..]);
+            at = 0;
+        }
+        queue.splice(at + 1..at + 1, waiting);
+        self.replace_queue(None, queue, at);
+        self.mixed = mixed;
+        self.start(library);
+    }
+
     /// 跳到队列里的第几首
     pub fn jump(&mut self, library: &Library, mut at: usize) {
         if at >= self.queue.len() {
@@ -174,6 +231,13 @@ impl Player {
         self.playing = true;
         self.mix();
         self.load(library);
+        if let Some(song) = self.song(library) {
+            let db = song.db;
+            if self.audio {
+                self.buffering = true;
+            }
+            self.emit(AudioOrder::Play(db));
+        }
     }
 
     /// 随机模式下，如果队列还没打乱过，现在打乱：正在放的排第一，插播的紧随其后
@@ -202,14 +266,21 @@ impl Player {
     }
 
     fn insert(&mut self, library: &Library, song: usize, at: usize) {
-        let Some((id, index)) = library.locate(song).map(|(id, index)| (id.to_string(), index)) else { return };
+        if song >= library.songs.len() {
+            return;
+        }
+        let place = library.locate(song).map(|(id, index)| (id.to_string(), index));
         if self.queue.is_empty() {
-            if let Some(playlist) = library.find(&id) {
+            if let Some((id, index)) = place
+                && let Some(playlist) = library.find(&id)
+            {
                 self.play(library, playlist, index);
+            } else {
+                self.play_songs(library, &[song], 0);
             }
             return;
         }
-        let item = self.item(song, Some((id, index)), true);
+        let item = self.item(song, place, true);
         self.queue.insert(at.min(self.queue.len()), item);
         self.stamp += 1;
     }
@@ -270,7 +341,7 @@ impl Player {
     }
 
     /// 这一首自然放完后，接着放队列里第几首
-    fn upcoming(&self) -> Option<usize> {
+    pub fn upcoming(&self) -> Option<usize> {
         match self.mode {
             _ if self.queue.is_empty() => None,
             Mode::LoopOne => Some(self.index),
@@ -278,6 +349,16 @@ impl Player {
             Mode::List => None,
             _ => self.queue.iter().position(|item| !item.inserted).or(Some(0)),
         }
+    }
+
+    /// 下一首将播放的歌曲编号（用于后台提前预取缓存）
+    pub fn next_db(&self, library: &Library) -> Option<i64> {
+        let at = self.upcoming()?;
+        if at == self.index {
+            return None;
+        }
+        let song = self.queue.get(at)?.song;
+        library.songs.get(song).map(|s| s.db)
     }
 
     pub fn next(&mut self, library: &Library) {
@@ -322,12 +403,19 @@ impl Player {
     /// 一首放完了
     fn finish(&mut self, library: &Library) {
         if self.mode == Mode::LoopOne {
-            self.position = 0.0;
+            if self.audio {
+                // 音频流已结束，重播当前曲目（直接命中本地缓存）
+                self.start(library);
+            } else {
+                self.position = 0.0;
+            }
         } else if self.upcoming().is_some() {
             self.next(library);
         } else {
             self.playing = false;
+            self.buffering = false;
             self.position = self.length;
+            self.emit(AudioOrder::Stop);
         }
     }
 
@@ -336,28 +424,70 @@ impl Player {
             return;
         }
         self.playing = !self.playing;
+        self.emit(if self.playing { AudioOrder::Resume } else { AudioOrder::Pause });
     }
 
-    /// 拖动进度条
+    /// 拖动时调用：只移动画面，松手后再用 `settle` 真正跳转
     pub fn scrub(&mut self, progress: f32) {
         self.position = progress.clamp(0.0, 1.0) * self.seconds as f32;
     }
 
+    pub fn settle(&mut self) {
+        self.emit(AudioOrder::Seek(self.position));
+    }
+
     pub fn seek(&mut self, seconds: f32) {
         self.position = seconds.clamp(0.0, self.seconds as f32);
+        self.settle();
     }
 
     pub fn skip(&mut self, seconds: f32) {
         self.seek(self.position + seconds);
     }
 
+    /// 音频引擎开始出声时更新精确时长与试听状态
+    pub fn on_started(&mut self, duration: Option<f32>, trial: bool) {
+        self.buffering = false;
+        self.trial = trial;
+        if let Some(d) = duration.filter(|&d| d > 0.5) {
+            self.length = d;
+            self.seconds = d.round() as u32;
+        }
+    }
+
+    /// 用音频引擎的真实播放进度平滑校准
+    pub fn on_progress(&mut self, position: f32, playing: bool) {
+        self.buffering = false;
+        self.playing = playing;
+        let clamped = if self.length > 0.0 { position.clamp(0.0, self.length) } else { position.max(0.0) };
+        let gap = clamped - self.position;
+        self.position += if gap.abs() > 0.6 { gap } else { gap * 0.35 };
+    }
+
+    /// 音频引擎回报当前曲目已播完
+    pub fn on_ended(&mut self, library: &Library) {
+        self.buffering = false;
+        self.finish(library);
+    }
+
+    /// 收到后台算好的真实波形时替换占位波形
+    pub fn set_waveform(&mut self, library: &Library, db: i64, bars: Vec<f32>) {
+        if self.song(library).is_some_and(|s| s.db == db) && bars.len() == BARS {
+            self.waveform = bars;
+        }
+    }
+
     /// 时间前进 dt 秒
     pub fn tick(&mut self, library: &Library, dt: f32) {
-        if !self.playing || self.queue.is_empty() {
+        if !self.playing || self.queue.is_empty() || self.buffering {
             return;
         }
         self.position += dt;
-        if self.length - self.position <= 0.0 {
+        if self.audio {
+            if self.length > 0.0 {
+                self.position = self.position.min(self.length);
+            }
+        } else if self.length - self.position <= 0.0 {
             self.finish(library);
         }
     }
@@ -380,7 +510,7 @@ pub fn clock(seconds: u32) -> String {
     format!("{}:{:02}", seconds / 60, seconds % 60)
 }
 
-/// 占位波形，后续接入音频引擎后改为真实波形
+/// 占位波形，收到后台算好的真实波形后会立刻替换
 fn made_up_waveform(seed: u32) -> Vec<f32> {
     let seed = seed.wrapping_mul(2654435761) >> 16;
     let shift = (seed % 7) as f32 * 0.02 - 0.06;
@@ -531,5 +661,34 @@ mod tests {
         player.tick(&library, 1.0);
         assert!(player.song(&library).is_none());
         assert_eq!(player.progress(), 0.0);
+    }
+
+    #[test]
+    fn audio_mode_emits_orders_and_advances_on_ended() {
+        let library = Library::demo();
+        let mut player = Player::with_audio();
+        player.play(&library, 0, 1);
+        assert!(player.buffering);
+        assert_eq!(player.orders, [AudioOrder::Play(2)]);
+        player.orders.clear();
+
+        // 引擎还没开始出声时，tick 不提前切歌
+        player.tick(&library, 999.0);
+        assert_eq!(player.index, 1);
+
+        player.on_started(Some(30.0), true);
+        assert!(!player.buffering && player.trial && player.seconds == 30);
+        assert_eq!(player.next_db(&library), Some(3));
+
+        player.on_ended(&library);
+        assert_eq!(player.index, 2);
+        assert_eq!(player.orders, [AudioOrder::Play(3)]);
+
+        // 单曲循环在真实音频模式下重新播放同一首
+        player.orders.clear();
+        player.set_mode(Mode::LoopOne);
+        player.on_ended(&library);
+        assert_eq!(player.index, 2);
+        assert_eq!(player.orders, [AudioOrder::Play(3)]);
     }
 }

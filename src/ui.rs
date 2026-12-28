@@ -7,7 +7,9 @@ use crate::{
     covers::Cover,
     geometry::{BANNER, Geometry, TOP, WIN_BTN},
     mood::Params,
+    netease::QrMatrix,
     player::{Mode, clock},
+    settings::Quality,
     timeline,
     view::View,
     world::{Link, World},
@@ -20,13 +22,15 @@ use egui::{
 };
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
 };
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Action {
     /// 播放某个歌单的第几首
     Play(usize, usize),
+    /// 播放一组临时列表（如网易云全站搜索结果）里的第几首
+    PlaySongs(Vec<usize>, usize),
     /// 跳到队列里的第几首
     Jump(usize),
     /// 把某首歌插到下一首 / 加到队尾
@@ -47,10 +51,18 @@ pub enum Action {
     Like(usize),
     /// 搜索框内容变了
     Search(String),
+    /// 触发网易云全站搜索
+    CloudSearch(String),
     /// 开关歌词
     Lyrics(bool),
-    /// 进入演示模式
+    /// 进入演示模式 / 切回网易云登录
     Demo,
+    ConnectNetease,
+    /// 刷新登录二维码 / 刷新歌单 / 退出登录 / 切换音质
+    RetryQr,
+    Refresh,
+    Logout,
+    Quality(Quality),
     /// 是否用磨砂风
     Frosted(bool),
     /// 窗口控制：最小化、最大化/还原、关闭
@@ -302,8 +314,21 @@ fn heading(painter: &Painter, scene: &Scene, page: &Page, listing: &Listing) {
             Some(list) => (list.name.clone(), "正在读取…".into()),
             None => return,
         },
-        Source::Search(words) if songs.is_empty() => (format!("“{words}”"), "没有找到，换个词试试".into()),
-        Source::Search(words) => (format!("“{words}”"), format!("在全部歌单里找到 {} 首", songs.len())),
+        Source::Search(words) if songs.is_empty() => (
+            format!("“{words}”"),
+            if scene.world.is_netease() { "歌单里没有找到，按回车或点右侧搜全站".into() } else { "没有找到，换个词试试".into() },
+        ),
+        Source::Search(words) => (
+            format!("“{words}”"),
+            if scene.world.is_netease() {
+                format!("歌单内找到 {} 首 · 按回车搜网易云全站", songs.len())
+            } else {
+                format!("在全部歌单里找到 {} 首", songs.len())
+            },
+        ),
+        Source::Cloud(words) if library.cloud_loading => (format!("“{words}”"), "正在搜索网易云全站…".into()),
+        Source::Cloud(words) if songs.is_empty() => (format!("“{words}”"), "网易云全站没有找到相关歌曲".into()),
+        Source::Cloud(words) => (format!("“{words}”"), format!("网易云全站找到 {} 首", songs.len())),
     };
     let width = page.play.x - page.title.x - 40.0;
     line(painter, page.title, &name, bold(27.0), theme.ink, width);
@@ -483,6 +508,7 @@ fn search(ui: &mut Ui, scene: &Scene) -> Option<Action> {
     if view.find {
         response.request_focus();
     }
+    let enter = focused && ui.input(|i| i.key_pressed(egui::Key::Enter));
     if !view.browse.query.is_empty() {
         let at = pos2(area.right() - 15.0, area.center().y);
         let clear = hit(ui, "clear search", Rect::from_center_size(at, vec2(26.0, 28.0)));
@@ -493,57 +519,163 @@ fn search(ui: &mut Ui, scene: &Scene) -> Option<Action> {
             return Some(Action::Search(String::new()));
         }
     }
+    if enter && scene.world.is_netease() && !query.trim().is_empty() {
+        return Some(Action::CloudSearch(query));
+    }
     (query != view.browse.query).then_some(Action::Search(query))
 }
 
-/// 侧栏底部的来源状态
+/// 侧栏底部的来源状态（已登录网易云时点击弹出音质/刷新/退出菜单）
 fn connection(ui: &Ui, scene: &Scene, bottom: f32) -> Option<Action> {
+    let mut result = None;
     let theme = scene.theme;
     let area = Rect::from_min_size(pos2(12.0, bottom - 74.0), vec2(180.0, 32.0));
-    let (words, action, strength) = match &scene.world.link {
-        Link::Demo => ("演示数据", None, 0.35),
-        Link::Idle => ("本地音乐 · 点击演示", Some(Action::Demo), 0.35),
+    let (words, direct_action, strength, has_menu) = match &scene.world.link {
+        Link::Demo => ("演示数据 · 登网易云".to_string(), Some(Action::ConnectNetease), 0.35, false),
+        Link::Connecting => ("网易云 · 连接中…".to_string(), None, 0.55, false),
+        Link::QrReady(_) => ("网易云 · 等待扫码".to_string(), None, 0.65, false),
+        Link::QrScanned(_) => ("网易云 · 待确认".to_string(), None, 0.85, false),
+        Link::Ready { nickname } => (format!("网易云 · {nickname}"), None, 1.0, true),
+        Link::Error(_) => ("网易云 · 点击重试".to_string(), Some(Action::RetryQr), 0.35, false),
     };
     let response = hit(ui, "connection", area);
-    if response.hovered() && action.is_some() {
+    if response.hovered() && (direct_action.is_some() || has_menu) {
         ui.painter().rect_filled(area, 8.0 * scene.style(), soft(theme.ink, 0.08));
     }
     let dot = Rect::from_center_size(pos2(area.left() + 16.0, area.center().y), vec2(8.0, 8.0));
     ui.painter().rect_filled(dot, 4.0 * scene.style(), soft(theme.accent, strength));
-    line(ui.painter(), pos2(area.left() + 30.0, area.center().y), words, regular(12.0), soft(theme.ink, 0.75), 146.0);
-    if response.clicked() { action } else { None }
+    line(ui.painter(), pos2(area.left() + 30.0, area.center().y), &words, regular(12.0), soft(theme.ink, 0.78), 146.0);
+    if has_menu {
+        let popup_id = ui.scope_id().with("ncm_menu");
+        if response.clicked() {
+            egui::Popup::toggle_id(ui.ctx(), popup_id);
+        }
+        egui::Popup::from_response(&response)
+            .id(popup_id)
+            .align(egui::RectAlign::TOP_START)
+            .gap(6.0)
+            .show(|ui| {
+            ui.set_min_width(168.0);
+            let next_q = scene.world.quality.following();
+            if ui.button(format!("音质：{}（切换）", scene.world.quality.name())).clicked() {
+                result = Some(Action::Quality(next_q));
+                ui.close();
+            }
+            if ui.button("刷新歌单").clicked() {
+                result = Some(Action::Refresh);
+                ui.close();
+            }
+            if ui.button("切换到演示模式").clicked() {
+                result = Some(Action::Demo);
+                ui.close();
+            }
+            if ui.button("退出网易云登录").clicked() {
+                result = Some(Action::Logout);
+                ui.close();
+            }
+        });
+    } else if response.clicked() {
+        result = direct_action;
+    }
+    result
 }
 
-/// 还没有歌单时的引导页
+/// 在面板中央画二维码点阵（自带白底与安静区，像素/磨砂两种风格都清晰可扫）
+fn draw_qr(painter: &Painter, center: Pos2, side: f32, qr: &QrMatrix, style: f32, theme: Theme) {
+    let card = Rect::from_center_size(center, vec2(side, side));
+    if style > 0.0 {
+        shadow(painter, card, 12.0, style);
+    } else {
+        painter.rect_filled(card.translate(vec2(5.0, 5.0)), 0.0, soft(theme.shadow, 0.55));
+    }
+    painter.rect_filled(card, 12.0 * style, Color32::WHITE);
+    let pad = 14.0;
+    let inner = side - pad * 2.0;
+    let cell = inner / qr.width as f32;
+    let origin = card.min + vec2(pad, pad);
+    let dark = Color32::from_gray(18);
+    for y in 0..qr.width {
+        for x in 0..qr.width {
+            if qr.cells[y * qr.width + x] {
+                let min = origin + vec2(x as f32 * cell, y as f32 * cell);
+                let max = origin + vec2((x + 1) as f32 * cell, (y + 1) as f32 * cell);
+                painter.rect_filled(Rect::from_min_max(min, max), 0.0, dark);
+            }
+        }
+    }
+}
+
+/// 还没有歌单时的引导与网易云扫码登录页
 fn welcome(ui: &Ui, scene: &Scene, area: Rect) -> Option<Action> {
     let theme = scene.theme;
-    let (title, about, button) = match &scene.world.link {
-        Link::Idle => (
-            "本地音乐（Windows 版）",
-            "第一阶段已完成 Windows 界面与渲染适配，本地扫描和音频播放将在下一阶段接入。现在可以先体验演示数据。",
-            Some(("进入演示", Action::Demo)),
-        ),
-        Link::Demo => ("还没有歌单", "演示歌单为空。", None),
-    };
     let painter = ui.painter();
-    let top = pos2(area.center().x, area.top() + 24.0);
-    text(painter, top, Align2::CENTER_CENTER, title, bold(26.0), theme.ink);
-    let mut job = egui::text::LayoutJob::simple(about.into(), regular(14.0), soft(theme.ink, 0.72), 460.0);
+    let top = pos2(area.center().x, area.top() + 14.0);
+
+    let (title, about, qr, buttons): (&str, String, Option<&QrMatrix>, Vec<(&str, Action)>) = match &scene.world.link {
+        Link::Connecting => (
+            "正在连接网易云音乐…",
+            "正在检查登录会话或获取登录二维码，请稍候。".into(),
+            None,
+            vec![("先体验演示", Action::Demo)],
+        ),
+        Link::QrReady(matrix) => (
+            "扫码登录网易云音乐",
+            "打开手机网易云音乐 App 扫一扫，登录后即可读取你的歌单并播放。".into(),
+            Some(matrix),
+            vec![("刷新二维码", Action::RetryQr), ("演示模式", Action::Demo)],
+        ),
+        Link::QrScanned(nick) => (
+            "已扫码，请在手机上确认",
+            if nick.is_empty() {
+                "请在手机网易云音乐上点击“确认登录”。".into()
+            } else {
+                format!("账号：{nick} · 请在手机上点击“确认登录”。")
+            },
+            None,
+            vec![("重新获取", Action::RetryQr)],
+        ),
+        Link::Ready { nickname } => (
+            "正在同步歌单…",
+            format!("已登录网易云（{nickname}），如果没有自动出现请点刷新。"),
+            None,
+            vec![("刷新歌单", Action::Refresh), ("演示模式", Action::Demo)],
+        ),
+        Link::Error(reason) => (
+            "连接网易云失败",
+            reason.clone(),
+            None,
+            vec![("重试", Action::RetryQr), ("演示模式", Action::Demo)],
+        ),
+        Link::Demo => ("还没有歌单", "演示歌单为空。".into(), None, vec![]),
+    };
+
+    text(painter, top, Align2::CENTER_CENTER, title, bold(24.0), theme.ink);
+    let mut job = egui::text::LayoutJob::simple(about, regular(13.5), soft(theme.ink, 0.72), 460.0);
     job.halign = egui::Align::Center;
     let galley = painter.layout_job(job);
-    let below = top.y + 34.0 + galley.size().y;
-    painter.galley(pos2(top.x, top.y + 28.0), galley, theme.ink);
+    let mut below = top.y + 24.0 + galley.size().y;
+    painter.galley(pos2(top.x, top.y + 22.0), galley, theme.ink);
+
+    if let Some(matrix) = qr {
+        let side = (area.height() - (below - area.top()) - 92.0).clamp(132.0, 196.0);
+        let center = pos2(top.x, below + 14.0 + side * 0.5);
+        draw_qr(painter, center, side, matrix, scene.style(), theme);
+        below = center.y + side * 0.5 + 10.0;
+    }
 
     let mut action = None;
-    if let Some((name, goal)) = button {
-        let area = Rect::from_min_size(pos2(top.x - 70.0, below + 18.0), vec2(140.0, 42.0));
-        let response = hit(ui, ("welcome", 0usize), area);
-        let area = if response.hovered() { area.expand(1.5) } else { area };
-        painter.rect_filled(area, 21.0 * scene.style(), theme.play);
-        text(painter, area.center(), Align2::CENTER_CENTER, name, regular(15.0), theme.play_icon);
+    let mut x = top.x - (buttons.len() as f32 * 144.0 - 12.0) * 0.5;
+    for (i, (name, goal)) in buttons.into_iter().enumerate() {
+        let btn = Rect::from_min_size(pos2(x, below + 12.0), vec2(132.0, 38.0));
+        let response = hit(ui, ("welcome", i), btn);
+        let face = if i == 0 { theme.play } else { soft(theme.ink, 0.12) };
+        let btn = if response.hovered() { btn.expand(1.5) } else { btn };
+        painter.rect_filled(btn, 19.0 * scene.style(), face);
+        text(painter, btn.center(), Align2::CENTER_CENTER, name, regular(14.0), if i == 0 { theme.play_icon } else { theme.ink });
         if response.clicked() {
             action = Some(goal);
         }
+        x += 144.0;
     }
     action
 }
@@ -613,6 +745,23 @@ pub fn library(ui: &mut Ui, scene: &Scene) -> Shown {
 
     if !browse.switching() {
         heading(&painter, scene, &page, current);
+        // 搜歌时在歌单内 / 网易云全站之间一键切换
+        if world.is_netease() {
+            let toggle = match &current.source {
+                Source::Search(words) => Some(("搜网易云全站", Action::CloudSearch(words.clone()))),
+                Source::Cloud(words) => Some(("切回歌单内", Action::Search(words.clone()))),
+                Source::Playlist(_) => None,
+            };
+            if let Some((label, goal)) = toggle {
+                let pill = Rect::from_center_size(pos2(page.play.x - 92.0, page.play.y), vec2(106.0, 32.0));
+                let response = hit(ui, "cloud_toggle", pill);
+                painter.rect_filled(pill, 16.0 * scene.style(), soft(theme.ink, if response.hovered() { 0.18 } else { 0.11 }));
+                text(&painter, pill.center(), Align2::CENTER_CENTER, label, regular(12.5), theme.ink);
+                if response.clicked() {
+                    action = Some(goal);
+                }
+            }
+        }
     }
     let ours = to.is_some() && player.playlist == to;
     if !current.songs.is_empty() {
@@ -682,11 +831,13 @@ pub fn library(ui: &mut Ui, scene: &Scene) -> Shown {
     Shown { action, scroll }
 }
 
-/// 播放列表里的第几首。搜索结果没有自己的播放队列，所以到它所在的歌单里播放：
-/// 先看搜索前正在看的那个，再看其他的
+/// 播放列表里的第几首。歌单内搜索跳回它所在的歌单播放；全站搜索直接组成临时队列播放
 fn play_from(scene: &Scene, listing: &Listing, index: usize) -> Option<Action> {
     if let Some(playlist) = listing.playlist() {
         return Some(Action::Play(playlist, index));
+    }
+    if matches!(listing.source, Source::Cloud(_)) {
+        return Some(Action::PlaySongs((*listing.songs).clone(), index));
     }
     let library = &scene.world.library;
     let song = *listing.songs.get(index)?;
@@ -977,14 +1128,30 @@ fn history(ui: &mut Ui, scene: &Scene, side: Rect) -> Option<Action> {
     action
 }
 
-/// 无边框窗口的顶部一体化栏：左侧淡色标题，右侧最小化 / 最大化 / 关闭
+/// 解码内嵌的圆角像素猫图标，画在无边框顶栏左上角
+fn app_icon_image() -> &'static ColorImage {
+    static IMAGE: OnceLock<ColorImage> = OnceLock::new();
+    IMAGE.get_or_init(|| {
+        let img = image::load_from_memory(include_bytes!("../assets/app-icon.png"))
+            .expect("内嵌应用图标有效")
+            .to_rgba8();
+        let (w, h) = img.dimensions();
+        ColorImage::from_rgba_unmultiplied([w as usize, h as usize], img.as_raw())
+    })
+}
+
+/// 无边框窗口的顶部一体化栏：左侧迷你像素猫图标 + 标题，右侧最小化 / 最大化 / 关闭
 fn window_bar(ui: &Ui, scene: &Scene) -> Option<Action> {
     let mut action = None;
     let (theme, style) = (scene.theme, scene.style());
     let painter = ui.painter();
     let width = scene.g.window[0] / scene.g.dpi;
     let mid_y = TOP * 0.5;
-    text(painter, pos2(16.0, mid_y), Align2::LEFT_CENTER, "Tuns", regular(12.0), soft(theme.ink, 0.52));
+    let icon_rect = Rect::from_center_size(pos2(22.0, mid_y), vec2(18.0, 18.0));
+    let icon_id = texture(painter, "tuns_app_icon".into(), false, app_icon_image());
+    let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+    painter.image(icon_id, icon_rect, uv, Color32::WHITE);
+    text(painter, pos2(36.0, mid_y), Align2::LEFT_CENTER, "Tuns", regular(12.0), soft(theme.ink, 0.62));
 
     let buttons = [(Action::Minimize, "win_min"), (Action::Maximize, "win_max"), (Action::Close, "win_close")];
     let left = width - WIN_BTN * 3.0;
@@ -1050,7 +1217,14 @@ pub fn bar(ui: &mut Ui, scene: &Scene) -> Option<Action> {
     if let (Some(index), Some(song)) = (player.current(), player.song(&world.library)) {
         let left = bar.left() + 82.0;
         line(&painter, pos2(left, y - 10.0), &song.title, regular(14.5), theme.bar, 142.0);
-        line(&painter, pos2(left, y + 11.0), &song.artist, regular(12.5), theme.bar_soft, 142.0);
+        let subtitle = if player.buffering {
+            format!("缓冲中… · {}", song.artist)
+        } else if player.trial {
+            format!("试听 · {}", song.artist)
+        } else {
+            song.artist.clone()
+        };
+        line(&painter, pos2(left, y + 11.0), &subtitle, regular(12.5), theme.bar_soft, 142.0);
         let at = pos2(bar.left() + 244.0, y);
         if hit(ui, "like", Rect::from_center_size(at, vec2(32.0, 32.0))).clicked() {
             action = Some(Action::Like(index));
@@ -1089,7 +1263,7 @@ pub fn bar(ui: &mut Ui, scene: &Scene) -> Option<Action> {
     let on = world.book.enabled;
     let at = pos2(bar.right() - 72.0, y);
     let area = Rect::from_center_size(at, vec2(30.0, 30.0));
-    let about = if on { "关闭歌词" } else { "打开歌词。会把正在播放的歌名、歌手、专辑和时长发给歌词库 lrclib.net 查询" };
+    let about = if on { "关闭歌词" } else { "打开歌词（优先网易云同步歌词）" };
     if hit(ui, "lyrics", area).on_hover_text(about).clicked() {
         action = Some(Action::Lyrics(!on));
     }
@@ -1121,6 +1295,16 @@ pub fn bar(ui: &mut Ui, scene: &Scene) -> Option<Action> {
     let tip = 4.0 * (k * 2.0 - 1.0);
     let points = vec![at + vec2(-7.0, -tip), at + vec2(0.0, tip), at + vec2(7.0, -tip)];
     painter.add(Shape::line(points, Stroke::new(2.0, theme.bar)));
+
+    // 顶部轻提示（如 VIP 试听片段、无版权自动跳过、音质切换）
+    if let Some((text_msg, left)) = &world.notice {
+        let alpha = (*left / 0.4).clamp(0.0, 1.0);
+        let center_x = g.window[0] / g.dpi * 0.5;
+        let galley = painter.layout_no_wrap(text_msg.clone(), regular(12.5), theme.button_icon_on_ink());
+        let pill = Rect::from_center_size(pos2(center_x, TOP * 0.5), galley.size() + vec2(22.0, 10.0));
+        painter.rect_filled(pill, 12.0 * style, soft(theme.ink, 0.88 * alpha));
+        painter.galley(pill.center() - galley.size() * 0.5, galley, soft(theme.button_icon_on_ink(), alpha));
+    }
     action
 }
 
@@ -1289,7 +1473,7 @@ mod tests {
             assert_eq!(at(60.0, bottom), Some(Action::Frosted(false)));
             assert_eq!(at(150.0, bottom), Some(Action::Frosted(true)));
             assert_eq!(at(60.0, 400.0), None);
-            assert_eq!(at(60.0, bottom - 40.0), None); // 演示模式没有连接可点
+            assert_eq!(at(60.0, bottom - 40.0), Some(Action::ConnectNetease)); // 演示模式底部可切回网易云登录
         });
     }
 
@@ -1389,18 +1573,31 @@ mod tests {
         assert_eq!(clicked, Some(Action::Play(1, 1)));
     }
 
-    /// 空歌单时提供演示入口，且各层绘制不崩溃
+    /// 空歌单的各种登录状态下，都要有合适的引导按钮且各层绘制不崩溃
     #[test]
     fn empty_library_offers_demo_entry() {
-        let world = World::idle();
-        let mut view = View::new();
-        view.tick(&world, 0.016);
-        let theme = Theme::new(&view.params, 0.0);
-        let scene = Scene { world: &world, view: &view, g: Geometry::new(1180, 760, 1.0, 0.0), theme, beat: 0.0 };
-        let page = Page::new(scene.g.panel.points(1.0), 0.0);
-        let found = (0..16).find_map(|i| click(page.list.center().x, page.list.top() + 40.0 + i as f32 * 12.0, |ui| library(ui, &scene).action));
-        assert_eq!(found, Some(Action::Demo));
-        assert_eq!(click(700.0, 500.0, |ui| now_playing(ui, &scene)), None);
-        assert_eq!(click(346.0, 704.0, |ui| bar(ui, &scene)), Some(Action::Toggle));
+        let qr = QrMatrix::from_url("https://music.163.com/login?codekey=test").unwrap();
+        let cases = [
+            (Link::Connecting, Some(Action::Demo)),
+            (Link::QrReady(qr), Some(Action::RetryQr)),
+            (Link::Error("x".into()), Some(Action::RetryQr)),
+        ];
+        for (link, expected) in cases {
+            let mut world = World::idle();
+            world.link = link.clone();
+            let mut view = View::new();
+            view.tick(&world, 0.016);
+            let theme = Theme::new(&view.params, 0.0);
+            let scene = Scene { world: &world, view: &view, g: Geometry::new(1180, 760, 1.0, 0.0), theme, beat: 0.0 };
+            let page = Page::new(scene.g.panel.points(1.0), 0.0);
+            let found = (0..32).find_map(|i| {
+                let y = page.list.top() + 30.0 + i as f32 * 10.0;
+                click(page.list.center().x - 60.0, y, |ui| library(ui, &scene).action)
+                    .or_else(|| click(page.list.center().x, y, |ui| library(ui, &scene).action))
+            });
+            assert_eq!(found, expected, "{link:?}");
+            assert_eq!(click(700.0, 500.0, |ui| now_playing(ui, &scene)), None);
+            assert_eq!(click(346.0, 704.0, |ui| bar(ui, &scene)), Some(Action::Toggle));
+        }
     }
 }

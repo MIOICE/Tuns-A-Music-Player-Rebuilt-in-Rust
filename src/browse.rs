@@ -9,6 +9,8 @@ pub const ROW: f32 = 44.0;
 pub enum Source {
     Playlist(usize),
     Search(String),
+    /// 网易云全站搜索结果
+    Cloud(String),
 }
 
 /// 一份歌曲列表
@@ -23,6 +25,9 @@ impl Listing {
         let songs = match &source {
             Source::Playlist(at) => library.playlists.get(*at).map(|list| list.songs.clone()).unwrap_or_default(),
             Source::Search(query) => library.search(query),
+            Source::Cloud(query) => {
+                if library.cloud_query == *query { library.cloud_results.clone() } else { Vec::new() }
+            }
         };
         Self { source, songs: Rc::new(songs) }
     }
@@ -89,6 +94,14 @@ impl Browse {
         self.query = query;
         let words = self.query.trim();
         let source = if words.is_empty() { Source::Playlist(self.home) } else { Source::Search(words.to_string()) };
+        self.show(Listing::new(library, source));
+    }
+
+    /// 切到网易云全站搜索结果
+    pub fn cloud(&mut self, library: &Library, query: String) {
+        self.query = query;
+        let words = self.query.trim();
+        let source = if words.is_empty() { Source::Playlist(self.home) } else { Source::Cloud(words.to_string()) };
         self.show(Listing::new(library, source));
     }
 

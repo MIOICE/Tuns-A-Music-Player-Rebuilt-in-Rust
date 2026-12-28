@@ -1,7 +1,7 @@
 //! 几层文字，各画到一张和窗口一样大的透明图上，再交给合成着色器。
 //! 分开画，每一层才能各自模糊和淡出。
 
-use crate::{geometry::Geometry, lyrics::Lyrics, ui::{self, Action, Scene, Theme}, view::View, world::World};
+use crate::{geometry::Geometry, lyrics::Lyrics, ui::{self, Action, Scene, Theme}, view::View, world::{Link, World}};
 use egui::{CursorIcon, Event, FullOutput, RawInput};
 use egui_wgpu::{RendererOptions, ScreenDescriptor};
 use wgpu::*;
@@ -189,7 +189,17 @@ impl Layers {
         // 完全看不见的层直接跳过
         if k < 0.75 {
             let scene = scene(0.0);
-            let motion = vec![beat, browse.switch.value, browse.scroll(&browse.current), style, taps, view.find as u8 as f32];
+            let motion = vec![
+                beat,
+                browse.switch.value,
+                browse.scroll(&browse.current),
+                style,
+                taps,
+                view.find as u8 as f32,
+                link_tag(&world.link),
+                world.quality as usize as f32,
+                world.library.cloud_loading as u8 as f32,
+            ];
             self.library.update(gpu, &targets[0], inputs.library, content(browse.stamp as usize, motion), |ui| {
                 let page = ui::library(ui, &scene);
                 action = page.action.or(action.take());
@@ -240,7 +250,18 @@ impl Layers {
                 }
             }
         }
-        let mut motion = vec![k, style, taps, view.cover.value, view.controls.icon.value, view.words.value, view.maximized as u8 as f32];
+        let mut motion = vec![
+            k,
+            style,
+            taps,
+            view.cover.value,
+            view.controls.icon.value,
+            view.words.value,
+            view.maximized as u8 as f32,
+            player.buffering as u8 as f32,
+            player.trial as u8 as f32,
+            notice_tag(&world.notice),
+        ];
         if style > 0.0 {
             let progress = (view.progress * 1200.0).round();
             motion.extend([beat, progress, view.grip, view.hover.unwrap_or(-1.0), view.label_shown(player) as u8 as f32]);
@@ -272,4 +293,22 @@ pub fn coarse(size: [u32; 2], cell: f32) -> [u32; 2] {
 /// 歌词的状态变了（比如从“正在找”变成找到了），也要重画
 fn notice_id(lyrics: &Lyrics) -> f32 {
     lyrics.notice().map_or(lyrics.lines().len() as f32, |notice| -(notice.len() as f32))
+}
+
+fn link_tag(link: &Link) -> f32 {
+    match link {
+        Link::Demo => 0.0,
+        Link::Connecting => 1.0,
+        Link::QrReady(qr) => 2.0 + (qr.cells.iter().filter(|&&c| c).count() % 997) as f32 * 0.001,
+        Link::QrScanned(nick) => 3.0 + nick.len() as f32 * 0.001,
+        Link::Ready { nickname } => 4.0 + nickname.len() as f32 * 0.001,
+        Link::Error(err) => 5.0 + err.len() as f32 * 0.001,
+    }
+}
+
+fn notice_tag(notice: &Option<(String, f32)>) -> f32 {
+    match notice {
+        None => 0.0,
+        Some((text, left)) => (text.len() as f32) + (*left * 10.0).ceil() * 0.001,
+    }
 }
