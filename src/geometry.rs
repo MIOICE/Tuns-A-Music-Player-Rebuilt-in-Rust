@@ -77,7 +77,7 @@ impl Geometry {
 
         let wave_scale = (2.0 * dpi).round().max(1.0);
         let wave_w = timeline::SIZE[0] as f32 * wave_scale;
-        let (from, to) = (bar.x + 452.0 * dpi, bar.x + bar.w - 96.0 * dpi);
+        let (from, to) = (bar.x + 452.0 * dpi, bar.x + bar.w - 132.0 * dpi);
         let wave = Area {
             x: (from + (to - from - wave_w) * 0.5).max(from).round(),
             y: bar.y.round(),

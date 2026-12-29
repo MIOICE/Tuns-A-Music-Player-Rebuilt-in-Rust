@@ -47,14 +47,37 @@ impl Quality {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Settings {
     pub frosted: bool,
     pub lyrics: bool,
+    /// 磨砂风歌词是否显示网易云中文翻译
+    pub translation: bool,
     pub mode: Mode,
     pub quality: Quality,
+    /// 播放音量 0.0 ~ 1.0
+    pub volume: f32,
+    pub muted: bool,
+    /// 点关闭按钮时是否隐藏到系统托盘继续放歌
+    pub close_to_tray: bool,
     /// 上次选的歌单
     pub playlist: Option<String>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            frosted: false,
+            lyrics: false,
+            translation: true,
+            mode: Mode::default(),
+            quality: Quality::default(),
+            volume: 1.0,
+            muted: false,
+            close_to_tray: false,
+            playlist: None,
+        }
+    }
 }
 
 fn path() -> Option<PathBuf> {
@@ -87,18 +110,33 @@ impl Settings {
     /// 文件缺失或损坏时用默认值
     fn parse(text: &str) -> Self {
         let value: Value = serde_json::from_str(text).unwrap_or_default();
-        let on = |name: &str| value[name].as_bool().unwrap_or(false);
+        let on = |name: &str, default: bool| value[name].as_bool().unwrap_or(default);
         let mode = value["mode"].as_u64().and_then(|at| Mode::ALL.get(at as usize)).copied().unwrap_or_default();
         let quality = value["quality"].as_u64().and_then(|at| Quality::ALL.get(at as usize)).copied().unwrap_or_default();
-        Self { frosted: on("frosted"), lyrics: on("lyrics"), mode, quality, playlist: value["playlist"].as_str().map(Into::into) }
+        let volume = value["volume"].as_f64().map(|v| (v as f32).clamp(0.0, 1.0)).unwrap_or(1.0);
+        Self {
+            frosted: on("frosted", false),
+            lyrics: on("lyrics", false),
+            translation: on("translation", true),
+            mode,
+            quality,
+            volume,
+            muted: on("muted", false),
+            close_to_tray: on("close_to_tray", false),
+            playlist: value["playlist"].as_str().map(Into::into),
+        }
     }
 
     fn text(&self) -> String {
         json!({
             "frosted": self.frosted,
             "lyrics": self.lyrics,
+            "translation": self.translation,
             "mode": self.mode as usize,
             "quality": self.quality as usize,
+            "volume": (self.volume * 100.0).round() / 100.0,
+            "muted": self.muted,
+            "close_to_tray": self.close_to_tray,
             "playlist": self.playlist,
         })
         .to_string()
@@ -121,8 +159,12 @@ mod tests {
         let settings = Settings {
             frosted: true,
             lyrics: false,
+            translation: false,
             mode: Mode::Shuffle,
             quality: Quality::Lossless,
+            volume: 0.65,
+            muted: true,
+            close_to_tray: true,
             playlist: Some("ABC".into()),
         };
         assert_eq!(Settings::parse(&settings.text()), settings);

@@ -42,8 +42,9 @@ pub enum Action {
     /// 滑动时间线（单位：格），或回到正在播放的歌
     Scroll(f32),
     Home,
-    /// 打开某个歌单
+    /// 打开某个歌单 / 强制刷新某一张歌单
     Open(usize),
+    RefreshPlaylist(usize),
     Toggle,
     Next,
     Previous,
@@ -53,8 +54,14 @@ pub enum Action {
     Search(String),
     /// 触发网易云全站搜索
     CloudSearch(String),
-    /// 开关歌词
+    /// 开关歌词 / 开关双语翻译
     Lyrics(bool),
+    Translation(bool),
+    /// 音量调节与静音
+    Volume(f32),
+    ToggleMute,
+    /// 关闭按钮是否隐藏到托盘
+    CloseToTray(bool),
     /// 进入演示模式 / 切回网易云登录
     Demo,
     ConnectNetease,
@@ -546,34 +553,37 @@ fn connection(ui: &Ui, scene: &Scene, bottom: f32) -> Option<Action> {
     ui.painter().rect_filled(dot, 4.0 * scene.style(), soft(theme.accent, strength));
     line(ui.painter(), pos2(area.left() + 30.0, area.center().y), &words, regular(12.0), soft(theme.ink, 0.78), 146.0);
     if has_menu {
-        let popup_id = ui.scope_id().with("ncm_menu");
-        if response.clicked() {
-            egui::Popup::toggle_id(ui.ctx(), popup_id);
-        }
-        egui::Popup::from_response(&response)
-            .id(popup_id)
+        egui::Popup::menu(&response)
             .align(egui::RectAlign::TOP_START)
             .gap(6.0)
             .show(|ui| {
-            ui.set_min_width(168.0);
-            let next_q = scene.world.quality.following();
-            if ui.button(format!("音质：{}（切换）", scene.world.quality.name())).clicked() {
-                result = Some(Action::Quality(next_q));
-                ui.close();
-            }
-            if ui.button("刷新歌单").clicked() {
-                result = Some(Action::Refresh);
-                ui.close();
-            }
-            if ui.button("切换到演示模式").clicked() {
-                result = Some(Action::Demo);
-                ui.close();
-            }
-            if ui.button("退出网易云登录").clicked() {
-                result = Some(Action::Logout);
-                ui.close();
-            }
-        });
+                ui.set_min_width(168.0);
+                let next_q = scene.world.quality.following();
+                if ui.button(format!("音质：{}（切换）", scene.world.quality.name())).clicked() {
+                    result = Some(Action::Quality(next_q));
+                    ui.close();
+                }
+                if ui.button(format!("双语歌词：{}", if scene.world.book.translation { "开" } else { "关" })).clicked() {
+                    result = Some(Action::Translation(!scene.world.book.translation));
+                    ui.close();
+                }
+                if ui.button(format!("关闭时隐藏到托盘：{}", if scene.world.close_to_tray { "开" } else { "关" })).clicked() {
+                    result = Some(Action::CloseToTray(!scene.world.close_to_tray));
+                    ui.close();
+                }
+                if ui.button("刷新歌单 (F5)").clicked() {
+                    result = Some(Action::Refresh);
+                    ui.close();
+                }
+                if ui.button("切换到演示模式").clicked() {
+                    result = Some(Action::Demo);
+                    ui.close();
+                }
+                if ui.button("退出网易云登录").clicked() {
+                    result = Some(Action::Logout);
+                    ui.close();
+                }
+            });
     } else if response.clicked() {
         result = direct_action;
     }
@@ -713,6 +723,18 @@ pub fn library(ui: &mut Ui, scene: &Scene) -> Shown {
 
     // 侧栏：选中的底色在两个歌单之间滑动；看搜索结果时没有选中的歌单，底色淡出
     text(&painter, pos2(24.0, TOP + 54.0), Align2::LEFT_CENTER, "歌单", regular(12.0), soft(theme.ink, 0.65));
+    if world.is_netease() {
+        let at = pos2(panel.left() - 24.0, TOP + 54.0);
+        let btn = Rect::from_center_size(at, vec2(24.0, 24.0));
+        let response = hit(ui, "refresh_playlists", btn).on_hover_text("刷新歌单 (F5)");
+        if response.hovered() {
+            painter.rect_filled(btn, 6.0 * scene.style(), soft(theme.ink, 0.10));
+        }
+        refresh_icon(&painter, at, soft(theme.ink, if response.hovered() { 0.95 } else { 0.60 }));
+        if response.clicked() {
+            action = Some(Action::Refresh);
+        }
+    }
     let side = Rect::from_min_max(pos2(12.0, TOP + 70.0), pos2(panel.left() - 12.0, panel.bottom() - 82.0));
     let k = browse.switch.value;
     let (from, to) = (browse.previous.playlist(), current.playlist());
@@ -732,6 +754,15 @@ pub fn library(ui: &mut Ui, scene: &Scene) -> Shown {
                 let response = response.on_hover_cursor(CursorIcon::PointingHand);
                 if response.clicked() {
                     action = Some(Action::Open(i));
+                }
+                if world.is_netease() {
+                    response.context_menu(|ui| {
+                        ui.set_min_width(130.0);
+                        if ui.button("刷新此歌单").clicked() {
+                            action = Some(Action::RefreshPlaylist(i));
+                            ui.close();
+                        }
+                    });
                 }
                 if response.hovered() && to != Some(i) {
                     ui.painter().rect_filled(row, 8.0 * scene.style(), soft(theme.ink, 0.06));
@@ -915,7 +946,7 @@ pub fn pixel_words(ui: &mut Ui, scene: &Scene) {
     }
 }
 
-/// 磨砂风歌词：整篇平滑滚动，正在唱的一句最清楚。两端的模糊和淡出由着色器做
+/// 磨砂风歌词：整篇平滑滚动，正在唱的一句最清楚（外语歌自动在下方配中文翻译）
 pub fn frosted_words(ui: &mut Ui, scene: &Scene) {
     let (view, theme, lyrics) = (scene.view, scene.theme, &scene.world.book.lyrics);
     let area = scene.g.verses();
@@ -927,18 +958,23 @@ pub fn frosted_words(ui: &mut Ui, scene: &Scene) {
         return;
     }
     let synced = matches!(lyrics, crate::lyrics::Lyrics::Synced(_));
-    let galleys: Vec<_> = lyrics
-        .lines()
+    let blocks: Vec<_> = lyrics
+        .paired_lines(scene.world.book.translation)
         .into_iter()
-        .map(|words| painter.layout(if words.is_empty() { "♪" } else { words }.to_string(), bold(25.0), Color32::PLACEHOLDER, area.width()))
+        .map(|(words, trans)| {
+            let main = painter.layout(if words.is_empty() { "♪" } else { words }.to_string(), bold(25.0), Color32::PLACEHOLDER, area.width());
+            let sub = trans.map(|t| painter.layout(t.to_string(), regular(15.5), Color32::PLACEHOLDER, area.width()));
+            let height = main.size().y + sub.as_ref().map_or(0.0, |g| 4.0 + g.size().y);
+            (main, sub, height)
+        })
         .collect();
-    // 每句高度不同（长句会换行），先算出各自的中心
+    // 每句（含翻译）高度不同，先算出各自块的中心
     let mut top = 0.0;
-    let centers: Vec<f32> = galleys
+    let centers: Vec<f32> = blocks
         .iter()
-        .map(|galley| {
-            let center = top + galley.size().y * 0.5;
-            top += galley.size().y + 20.0;
+        .map(|(_, _, height)| {
+            let center = top + height * 0.5;
+            top += height + 20.0;
             center
         })
         .collect();
@@ -946,14 +982,19 @@ pub fn frosted_words(ui: &mut Ui, scene: &Scene) {
     let verse = view.verse.value.clamp(0.0, last as f32);
     let (low, high) = (verse.floor() as usize, (verse.ceil() as usize).min(last));
     let focus = lerp(centers[low]..=centers[high], verse.fract());
-    for (i, galley) in galleys.into_iter().enumerate() {
+    for (i, (main, sub, height)) in blocks.into_iter().enumerate() {
         let y = middle + centers[i] - focus;
-        if y < panel.top() - 60.0 || y > panel.bottom() + 60.0 {
+        if y < panel.top() - 80.0 || y > panel.bottom() + 80.0 {
             continue;
         }
         let near = if synced { (1.0 - (i as f32 - verse).abs()).clamp(0.0, 1.0) } else { 0.6 };
-        let corner = pos2(area.left() + 6.0 * near, y - galley.size().y * 0.5);
-        painter.galley(corner, galley, soft(theme.ink, 0.34 + 0.66 * near));
+        let x = area.left() + 6.0 * near;
+        let top_y = y - height * 0.5;
+        let main_h = main.size().y;
+        painter.galley(pos2(x, top_y), main, soft(theme.ink, 0.34 + 0.66 * near));
+        if let Some(sub) = sub {
+            painter.galley(pos2(x, top_y + main_h + 4.0), sub, soft(theme.ink, 0.22 + 0.46 * near));
+        }
     }
 }
 
@@ -1259,14 +1300,27 @@ pub fn bar(ui: &mut Ui, scene: &Scene) -> Option<Action> {
     let radius = if response.hovered() { 23.0 } else { 22.0 };
     view.controls.play_button(&painter, at, radius, style, theme.button, theme.button_icon);
 
-    // 歌词开关：打开时是实心的
+    // 音量控制：点击弹出竖向滑块，右键静音，图标上滚轮直接微调
+    if let Some(vol_action) = volume_button(ui, scene, pos2(bar.right() - 110.0, y)) {
+        action = Some(vol_action);
+    }
+
+    // 歌词开关：打开时是实心的；右键可开关双语翻译
     let on = world.book.enabled;
     let at = pos2(bar.right() - 72.0, y);
     let area = Rect::from_center_size(at, vec2(30.0, 30.0));
-    let about = if on { "关闭歌词" } else { "打开歌词（优先网易云同步歌词）" };
-    if hit(ui, "lyrics", area).on_hover_text(about).clicked() {
+    let about = if on { "关闭歌词（右键开关中文翻译）" } else { "打开歌词（优先网易云双语同步歌词）" };
+    let lrc_resp = hit(ui, "lyrics", area).on_hover_text(about);
+    if lrc_resp.clicked() {
         action = Some(Action::Lyrics(!on));
     }
+    lrc_resp.context_menu(|ui| {
+        ui.set_min_width(136.0);
+        if ui.button(format!("双语翻译：{}", if world.book.translation { "开" } else { "关" })).clicked() {
+            action = Some(Action::Translation(!world.book.translation));
+            ui.close();
+        }
+    });
     let filled = view.words.value;
     painter.rect_filled(area.shrink(1.0), 8.0 * style, soft(theme.bar, 0.92 * filled));
     if filled < 1.0 {
@@ -1380,6 +1434,107 @@ pub fn tap(action: &Action) -> Option<Tap> {
         Action::Next => Some(Tap::Next),
         Action::Like(_) => Some(Tap::Like),
         _ => None,
+    }
+}
+
+/// 刷新歌单小图标（一段圆弧加箭头）
+fn refresh_icon(painter: &Painter, center: Pos2, color: Color32) {
+    let r = 5.5;
+    let stroke = Stroke::new(1.5, color);
+    let pts: Vec<Pos2> = (0..=10)
+        .map(|i| {
+            let a = -0.35 + (i as f32 / 10.0) * std::f32::consts::TAU * 0.78;
+            center + vec2(a.cos() * r, a.sin() * r)
+        })
+        .collect();
+    painter.add(Shape::line(pts, stroke));
+    let tip = center + vec2(r * (-0.35f32).cos(), r * (-0.35f32).sin());
+    painter.add(Shape::line(vec![tip + vec2(-3.5, -1.5), tip, tip + vec2(0.5, -4.0)], stroke));
+}
+
+/// 底部播放条的音量图标与向上弹出的竖向滑块
+fn volume_button(ui: &mut Ui, scene: &Scene, at: Pos2) -> Option<Action> {
+    let mut action = None;
+    let (world, theme, style) = (scene.world, scene.theme, scene.style());
+    let eff = world.effective_volume();
+    let area = Rect::from_center_size(at, vec2(34.0, 34.0));
+    let tip = if world.muted || eff <= 0.001 {
+        "已静音（点击调音量 / 右键恢复 / 滚轮微调）".into()
+    } else {
+        format!("音量 {}%（点击调音量 / 右键静音 / 滚轮微调）", (eff * 100.0).round() as i32)
+    };
+    let response = hit(ui, "volume_btn", area).on_hover_text(tip);
+    if response.hovered() {
+        ui.painter().rect_filled(area, 17.0 * style, soft(theme.bar, 0.10));
+        let wheel = ui.input(|i| i.smooth_scroll_delta.y);
+        if wheel.abs() > 1.0 {
+            let step = if wheel > 0.0 { 0.05 } else { -0.05 };
+            action = Some(Action::Volume((world.volume + step).clamp(0.0, 1.0)));
+        }
+    }
+    if response.secondary_clicked() {
+        action = Some(Action::ToggleMute);
+    }
+    speaker_icon(ui.painter(), at, eff, world.muted, soft(theme.bar, 0.85));
+
+    egui::Popup::from_toggle_button_response(&response)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        .align(egui::RectAlign::TOP)
+        .gap(10.0)
+        .show(|ui| {
+            ui.set_width(58.0);
+            ui.vertical_centered(|ui| {
+                ui.label(egui::RichText::new(format!("{}%", (eff * 100.0).round() as i32)).size(11.5));
+                let (track_area, track_resp) = ui.allocate_exact_size(vec2(28.0, 108.0), Sense::click_and_drag());
+                let p = ui.painter();
+                let bar_w = 6.0;
+                let track = Rect::from_center_size(track_area.center(), vec2(bar_w, 96.0));
+                p.rect_filled(track, 3.0 * style, soft(theme.ink, 0.18));
+                let fill_h = track.height() * eff;
+                let filled = Rect::from_min_max(pos2(track.left(), track.bottom() - fill_h), track.max);
+                p.rect_filled(filled, 3.0 * style, theme.accent);
+                let knob = pos2(track.center().x, track.bottom() - fill_h);
+                if style < 0.5 {
+                    p.rect_filled(Rect::from_center_size(knob, vec2(10.0, 10.0)), 0.0, theme.ink);
+                } else {
+                    p.circle_filled(knob, 6.0, theme.ink);
+                }
+                if (track_resp.clicked() || track_resp.dragged())
+                    && let Some(pos) = track_resp.interact_pointer_pos()
+                {
+                    let v = ((track.bottom() - pos.y) / track.height()).clamp(0.0, 1.0);
+                    action = Some(Action::Volume(v));
+                }
+                let mute_label = if world.muted || eff <= 0.001 { "恢复" } else { "静音" };
+                if ui.small_button(mute_label).clicked() {
+                    action = Some(Action::ToggleMute);
+                }
+            });
+        });
+    action
+}
+
+fn speaker_icon(painter: &Painter, c: Pos2, level: f32, muted: bool, color: Color32) {
+    // 喇叭主体
+    let body = vec![
+        c + vec2(-7.5, -2.5),
+        c + vec2(-4.0, -2.5),
+        c + vec2(0.0, -6.0),
+        c + vec2(0.0, 6.0),
+        c + vec2(-4.0, 2.5),
+        c + vec2(-7.5, 2.5),
+    ];
+    painter.add(Shape::convex_polygon(body, color, Stroke::NONE));
+    let stroke = Stroke::new(1.5, color);
+    if muted || level <= 0.001 {
+        painter.line_segment([c + vec2(3.0, -3.0), c + vec2(8.0, 3.0)], stroke);
+        painter.line_segment([c + vec2(3.0, 3.0), c + vec2(8.0, -3.0)], stroke);
+    } else {
+        // 小声波弧
+        painter.add(Shape::line(vec![c + vec2(3.0, -3.0), c + vec2(4.4, 0.0), c + vec2(3.0, 3.0)], stroke));
+        if level > 0.45 {
+            painter.add(Shape::line(vec![c + vec2(6.0, -5.2), c + vec2(7.8, 0.0), c + vec2(6.0, 5.2)], stroke));
+        }
     }
 }
 
@@ -1599,5 +1754,37 @@ mod tests {
             assert_eq!(click(700.0, 500.0, |ui| now_playing(ui, &scene)), None);
             assert_eq!(click(346.0, 704.0, |ui| bar(ui, &scene)), Some(Action::Toggle));
         }
+    }
+
+    #[test]
+    fn volume_popup_toggles_and_closes_outside() {
+        let world = World::demo();
+        let mut view = View::new();
+        view.tick(&world, 0.016);
+        let theme = Theme::new(&view.params, 1.0);
+        let scene = Scene { world: &world, view: &view, g: Geometry::new(1180, 760, 1.0, 0.0), theme, beat: 0.0 };
+        let ctx = egui::Context::default();
+        ctx.set_fonts(fonts());
+        let run = |events: Vec<Event>| {
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(1180.0, 760.0));
+            let mut output = ctx.run_ui(RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+                let _ = bar(ui, &scene);
+            });
+            output.textures_delta.clear();
+        };
+        let click_at = |at: Pos2| {
+            let btn = |pressed| Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+            run(vec![Event::PointerMoved(at)]);
+            run(vec![btn(true)]);
+            run(vec![btn(false)]);
+            run(vec![]);
+        };
+        let speaker = pos2(scene.g.bar.x + scene.g.bar.w - 110.0, scene.g.bar.y + scene.g.bar.h * 0.5);
+        run(vec![]);
+        assert!(!egui::Popup::is_any_open(&ctx));
+        click_at(speaker);
+        assert!(egui::Popup::is_any_open(&ctx));
+        click_at(pos2(300.0, 300.0));
+        assert!(!egui::Popup::is_any_open(&ctx));
     }
 }

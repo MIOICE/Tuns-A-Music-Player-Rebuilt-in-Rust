@@ -28,6 +28,7 @@ pub enum AudioCmd {
     Pause,
     Resume,
     Seek(f32),
+    Volume(f32),
     Stop,
 }
 
@@ -61,7 +62,7 @@ pub struct Engine {
 }
 
 impl Engine {
-    pub fn start(session: Session) -> Self {
+    pub fn start(session: Session, initial_volume: f32) -> Self {
         let (cmd_tx, cmd_rx) = channel::<InternalCmd>();
         let (evt_tx, evt_rx) = channel::<EngineEvent>();
         let (load_tx, load_rx) = channel::<LoaderJob>();
@@ -78,7 +79,7 @@ impl Engine {
         thread::spawn(move || loader_worker(session, load_rx, load_cmd, wave_tx, load_ticket));
 
         // 音频输出与播放控制线程
-        thread::spawn(move || audio_worker(cmd_rx, load_tx, evt_tx));
+        thread::spawn(move || audio_worker(cmd_rx, load_tx, evt_tx, initial_volume.clamp(0.0, 1.0)));
 
         Self { cmd_tx, events: evt_rx, ticket }
     }
@@ -106,13 +107,17 @@ impl Engine {
         let _ = self.cmd_tx.send(InternalCmd::User(AudioCmd::Seek(seconds), 0));
     }
 
+    pub fn set_volume(&self, volume: f32) {
+        let _ = self.cmd_tx.send(InternalCmd::User(AudioCmd::Volume(volume.clamp(0.0, 1.0)), 0));
+    }
+
     pub fn stop(&self) {
         let t = self.ticket.fetch_add(1, Ordering::SeqCst) + 1;
         let _ = self.cmd_tx.send(InternalCmd::User(AudioCmd::Stop, t));
     }
 }
 
-fn audio_worker(cmd_rx: Receiver<InternalCmd>, load_tx: Sender<LoaderJob>, evt_tx: Sender<EngineEvent>) {
+fn audio_worker(cmd_rx: Receiver<InternalCmd>, load_tx: Sender<LoaderJob>, evt_tx: Sender<EngineEvent>, mut volume: f32) {
     let stream = match OutputStream::try_default() {
         Ok(pair) => Some(pair),
         Err(err) => {
@@ -165,6 +170,12 @@ fn audio_worker(cmd_rx: Receiver<InternalCmd>, load_tx: Sender<LoaderJob>, evt_t
                         pending_seek = Some(target);
                     }
                 }
+                AudioCmd::Volume(v) => {
+                    volume = v.clamp(0.0, 1.0);
+                    if let Some(s) = &sink {
+                        s.set_volume(volume);
+                    }
+                }
                 AudioCmd::Stop => {
                     current_ticket = ticket;
                     active_ticket = None;
@@ -188,6 +199,7 @@ fn audio_worker(cmd_rx: Receiver<InternalCmd>, load_tx: Sender<LoaderJob>, evt_t
                         let duration = source.total_duration().map(|d| d.as_secs_f32());
                         match Sink::try_new(handle) {
                             Ok(new_sink) => {
+                                new_sink.set_volume(volume);
                                 new_sink.append(source);
                                 if let Some(sec) = pending_seek.take() {
                                     let _ = new_sink.try_seek(Duration::from_secs_f32(sec));

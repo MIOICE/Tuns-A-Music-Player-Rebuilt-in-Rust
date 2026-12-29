@@ -1,7 +1,7 @@
 //! 网易云音乐纯 Rust 客户端（eapi 协议）。
 //!
-//! 在后台线程里负责扫码登录、持久化会话、读取歌单/红心、全站搜歌、
-//! 解析播放地址与歌词。主界面通过通道收发消息，不阻塞画面。
+//! 在后台线程里负责扫码登录、持久化会话、每日推荐、歌单实时刷新、红心同步、
+//! 全站搜歌、播放地址与双语歌词。主界面通过通道收发消息，不阻塞画面。
 
 use crate::{library::{Playlist, Song}, settings::Quality};
 use aes::{Aes128, cipher::{BlockDecrypt, BlockEncrypt, KeyInit, generic_array::GenericArray}};
@@ -14,9 +14,12 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+pub const DAILY_ID: &str = "__daily__";
+
 const EAPI_KEY: &[u8; 16] = b"e82ckenh8dichen8";
 const EAPI_HOST: &str = "https://interface3.music.163.com";
 const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36";
+const AUTO_SYNC_INTERVAL: Duration = Duration::from_secs(60);
 
 /// 二维码点阵（边长 × 边长，true = 黑块）
 #[derive(Debug, Clone, PartialEq)]
@@ -41,6 +44,13 @@ pub struct TrackUrl {
     pub trial: bool,
 }
 
+/// 网易云返回的歌词（原文 + 可选中文翻译）
+#[derive(Debug, Clone)]
+pub struct NeteaseLyric {
+    pub main: String,
+    pub trans: Option<String>,
+}
+
 /// 发给网易云后台线程的指令
 #[derive(Debug)]
 pub enum Command {
@@ -48,11 +58,13 @@ pub enum Command {
     StartQr,
     /// 退出登录并清除本地会话
     Logout,
-    /// 刷新歌单目录并重新加载
-    Refresh,
-    /// 加载某个歌单的曲目详情
+    /// 刷新歌单目录，并优先重新拉取当前正在看的歌单
+    Refresh { active: Option<String>, silent: bool },
+    /// 强制重新拉取某一个歌单（忽略已加载缓存）
+    RefreshPlaylist(String),
+    /// 按需加载某个还没读取过的歌单
     LoadPlaylist(String),
-    /// 红心收藏或取消
+    /// 红心收藏或取消（会自动刷新“我喜欢的音乐”歌单）
     Like { db: i64, liked: bool },
     /// 网易云全站搜歌
     Search(String),
@@ -194,16 +206,23 @@ impl Session {
         Ok(Some(TrackUrl { url, trial }))
     }
 
-    /// 获取网易云原生同步歌词
-    pub fn lyric(&self, db: i64) -> Result<Option<String>, String> {
+    /// 获取网易云原生同步歌词与中文翻译
+    pub fn lyric(&self, db: i64) -> Result<Option<NeteaseLyric>, String> {
         let agent = make_agent(12);
         let body = json!({ "id": db, "lv": -1, "tv": -1, "rv": -1, "yv": -1 });
         let value = post_eapi(&agent, self, "/api/song/lyric", body)?;
         if value["nolyric"].as_bool() == Some(true) || value["pureMusic"].as_bool() == Some(true) {
-            return Ok(Some(String::new()));
+            return Ok(Some(NeteaseLyric { main: String::new(), trans: None }));
         }
-        let text = value["lrc"]["lyric"].as_str().map(str::to_string);
-        Ok(text)
+        let Some(main) = value["lrc"]["lyric"].as_str().map(str::to_string) else {
+            return Ok(None);
+        };
+        let trans = value["tlyric"]["lyric"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        Ok(Some(NeteaseLyric { main, trans }))
     }
 }
 
@@ -238,11 +257,30 @@ fn worker(session: Session, commands: Receiver<Command>, events: Sender<Event>) 
     let mut liked: HashSet<i64> = HashSet::new();
     let mut loaded_playlists: HashSet<String> = HashSet::new();
     let mut pending_playlists: Vec<String> = Vec::new();
+    let mut liked_playlist_id: Option<String> = None;
+    let mut active_playlist: Option<String> = None;
     let mut qr_key: Option<String> = None;
     let mut qr_next_poll = Instant::now();
+    let mut next_auto_sync = Instant::now() + AUTO_SYNC_INTERVAL;
 
     let send = |evt: Event| {
         let _ = events.send(evt);
+    };
+
+    let queue_initial = |playlists: &[Playlist], active: Option<&str>, pending: &mut Vec<String>, liked_pl: &mut Option<String>| {
+        *liked_pl = playlists.iter().find(|p| p.id != DAILY_ID).map(|p| p.id.clone());
+        pending.clear();
+        // 优先加载当前正在看的歌单，再预加载每日推荐和前几个歌单
+        if let Some(id) = active
+            && playlists.iter().any(|p| p.id == id)
+        {
+            pending.push(id.to_string());
+        }
+        for p in playlists.iter().take(5) {
+            if !pending.contains(&p.id) {
+                pending.push(p.id.clone());
+            }
+        }
     };
 
     // 启动时如果已有持久化会话，先校验登录态并拉歌单；否则直接生成登录二维码
@@ -250,7 +288,8 @@ fn worker(session: Session, commands: Receiver<Command>, events: Sender<Event>) 
         match load_account_and_playlists(&agent, &session, &mut liked) {
             Ok(Some((nickname, playlists))) => {
                 send(Event::LoggedIn { nickname });
-                pending_playlists = playlists.iter().take(4).map(|p| p.id.clone()).collect();
+                queue_initial(&playlists, None, &mut pending_playlists, &mut liked_playlist_id);
+                active_playlist = playlists.first().map(|p| p.id.clone());
                 send(Event::Playlists(playlists));
             }
             Ok(None) => {
@@ -271,7 +310,7 @@ fn worker(session: Session, commands: Receiver<Command>, events: Sender<Event>) 
         } else if !pending_playlists.is_empty() {
             Duration::from_millis(120)
         } else {
-            Duration::from_secs(60)
+            Duration::from_secs(2)
         };
 
         match commands.recv_timeout(timeout) {
@@ -284,33 +323,57 @@ fn worker(session: Session, commands: Receiver<Command>, events: Sender<Event>) 
                 liked.clear();
                 loaded_playlists.clear();
                 pending_playlists.clear();
+                liked_playlist_id = None;
+                active_playlist = None;
                 send(Event::LoggedOut);
                 start_qr(&agent, &session, &mut qr_key, &mut qr_next_poll, &send);
             }
-            Ok(Command::Refresh) => {
+            Ok(Command::Refresh { active, silent }) => {
+                if let Some(id) = active {
+                    active_playlist = Some(id);
+                }
                 loaded_playlists.clear();
-                pending_playlists.clear();
+                next_auto_sync = Instant::now() + AUTO_SYNC_INTERVAL;
                 match load_account_and_playlists(&agent, &session, &mut liked) {
                     Ok(Some((nickname, playlists))) => {
                         send(Event::LoggedIn { nickname });
-                        pending_playlists = playlists.iter().take(4).map(|p| p.id.clone()).collect();
+                        queue_initial(&playlists, active_playlist.as_deref(), &mut pending_playlists, &mut liked_playlist_id);
                         send(Event::Playlists(playlists));
-                        send(Event::Notice("歌单已刷新".into()));
+                        if !silent {
+                            send(Event::Notice("歌单已刷新".into()));
+                        }
                     }
                     Ok(None) => {
                         session.clear();
                         send(Event::LoggedOut);
                         start_qr(&agent, &session, &mut qr_key, &mut qr_next_poll, &send);
                     }
-                    Err(err) => send(Event::Notice(format!("刷新失败：{err}"))),
+                    Err(err) => {
+                        if !silent {
+                            send(Event::Notice(format!("刷新失败：{err}")));
+                        }
+                    }
+                }
+            }
+            Ok(Command::RefreshPlaylist(id)) => {
+                active_playlist = Some(id.clone());
+                pending_playlists.retain(|p| p != &id);
+                match fetch_any_playlist(&agent, &session, &id, &liked) {
+                    Ok(songs) => {
+                        loaded_playlists.insert(id.clone());
+                        send(Event::Songs { playlist: id, songs });
+                        send(Event::Notice("当前歌单已刷新".into()));
+                    }
+                    Err(err) => send(Event::Notice(format!("刷新歌单失败：{err}"))),
                 }
             }
             Ok(Command::LoadPlaylist(id)) => {
+                active_playlist = Some(id.clone());
                 if loaded_playlists.contains(&id) {
                     continue;
                 }
                 pending_playlists.retain(|p| p != &id);
-                match fetch_playlist_songs(&agent, &session, &id, &liked) {
+                match fetch_any_playlist(&agent, &session, &id, &liked) {
                     Ok(songs) => {
                         loaded_playlists.insert(id.clone());
                         send(Event::Songs { playlist: id, songs });
@@ -321,6 +384,14 @@ fn worker(session: Session, commands: Receiver<Command>, events: Sender<Event>) 
             Ok(Command::Like { db, liked: yes }) => {
                 if yes { liked.insert(db); } else { liked.remove(&db); }
                 let _ = post_eapi(&agent, &session, "/api/radio/like", json!({ "trackId": db, "like": yes }));
+                // 同步刷新“我喜欢的音乐”歌单，不必重启就能看到刚收藏的歌
+                if let Some(fav_id) = liked_playlist_id.clone() {
+                    thread::sleep(Duration::from_millis(250));
+                    if let Ok(songs) = fetch_any_playlist(&agent, &session, &fav_id, &liked) {
+                        loaded_playlists.insert(fav_id.clone());
+                        send(Event::Songs { playlist: fav_id, songs });
+                    }
+                }
             }
             Ok(Command::Search(query)) => {
                 match cloud_search(&agent, &session, &query, &liked) {
@@ -351,7 +422,9 @@ fn worker(session: Session, commands: Receiver<Command>, events: Sender<Event>) 
                         Ok(Some((nickname, playlists))) => {
                             session.save();
                             send(Event::LoggedIn { nickname });
-                            pending_playlists = playlists.iter().take(4).map(|p| p.id.clone()).collect();
+                            queue_initial(&playlists, None, &mut pending_playlists, &mut liked_playlist_id);
+                            active_playlist = playlists.first().map(|p| p.id.clone());
+                            next_auto_sync = Instant::now() + AUTO_SYNC_INTERVAL;
                             send(Event::Playlists(playlists));
                         }
                         Ok(None) => send(Event::Error("登录状态验证失败，请重新扫码".into())),
@@ -362,18 +435,50 @@ fn worker(session: Session, commands: Receiver<Command>, events: Sender<Event>) 
             }
         }
 
-        // 后台轻柔预加载前几个歌单（其余歌单点击时再按需读取，避免触发风控）
+        // 后台轻柔加载待刷新歌单
         if qr_key.is_none()
             && let Some(id) = pending_playlists.first().cloned()
         {
             pending_playlists.remove(0);
             if !loaded_playlists.contains(&id)
-                && let Ok(songs) = fetch_playlist_songs(&agent, &session, &id, &liked)
+                && let Ok(songs) = fetch_any_playlist(&agent, &session, &id, &liked)
             {
                 loaded_playlists.insert(id.clone());
                 send(Event::Songs { playlist: id, songs });
             }
         }
+
+        // 定时后台静默同步：在手机/网页端加歌后，无需重启即可自动出现
+        if qr_key.is_none() && pending_playlists.is_empty() && session.has_login() && Instant::now() >= next_auto_sync {
+            next_auto_sync = Instant::now() + AUTO_SYNC_INTERVAL;
+            if let Ok(Some((_, playlists))) = load_account_and_playlists(&agent, &session, &mut liked) {
+                send(Event::Playlists(playlists));
+                // 只静默刷新当前正在看的歌单和“我喜欢的音乐”，控制请求频率
+                let mut targets = Vec::new();
+                if let Some(id) = active_playlist.clone() {
+                    targets.push(id);
+                }
+                if let Some(fav) = liked_playlist_id.clone()
+                    && !targets.contains(&fav)
+                {
+                    targets.push(fav);
+                }
+                for id in targets {
+                    if let Ok(songs) = fetch_any_playlist(&agent, &session, &id, &liked) {
+                        loaded_playlists.insert(id.clone());
+                        send(Event::Songs { playlist: id, songs });
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn fetch_any_playlist(agent: &ureq::Agent, session: &Session, id: &str, liked: &HashSet<i64>) -> Result<Vec<Song>, String> {
+    if id == DAILY_ID {
+        fetch_daily_songs(agent, session, liked)
+    } else {
+        fetch_playlist_songs(agent, session, id, liked)
     }
 }
 
@@ -456,8 +561,18 @@ fn load_account_and_playlists(
     }
 
     let list_res = post_eapi(agent, session, "/api/user/playlist", json!({ "uid": uid, "limit": 100, "offset": 0, "includeVideo": true }))?;
-    let playlists = parse_playlists(&list_res);
+    let mut playlists = vec![Playlist::empty(DAILY_ID.into(), "每日推荐".into())];
+    playlists.extend(parse_playlists(&list_res));
     Ok(Some((nickname, playlists)))
+}
+
+fn fetch_daily_songs(agent: &ureq::Agent, session: &Session, liked: &HashSet<i64>) -> Result<Vec<Song>, String> {
+    let value = post_eapi(agent, session, "/api/v3/discovery/recommend/songs", json!({}))?;
+    let songs = value["data"]["dailySongs"]
+        .as_array()
+        .map(|arr| arr.iter().filter_map(|item| parse_song(item, liked)).collect())
+        .unwrap_or_default();
+    Ok(songs)
 }
 
 fn fetch_playlist_songs(agent: &ureq::Agent, session: &Session, id: &str, liked: &HashSet<i64>) -> Result<Vec<Song>, String> {
@@ -720,7 +835,7 @@ mod tests {
         let agent = make_agent(12);
         let key = fetch_qr_key(&agent, &session).expect("应能拿到 unikey");
         assert!(!key.is_empty());
-        let lyric = session.lyric(347230).expect("应能拿到歌词");
-        assert!(lyric.unwrap_or_default().contains('['));
+        let lyric = session.lyric(347230).expect("应能拿到歌词").unwrap();
+        assert!(lyric.main.contains('['));
     }
 }

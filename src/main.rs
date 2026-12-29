@@ -2,8 +2,9 @@
 //! Tuns：Windows 网易云音乐播放器，像素和磨砂两种风格
 //!
 //! 操作：点横幅或播放条右侧的箭头展开“正在播放”，Esc 返回；
-//! 拖动底部波形跳转，空格播放/暂停，← → 快退/快进 5 秒，S 切换风格，
-//! L 开关歌词，M 换播放模式，Ctrl+F 搜索（回车搜全站），1~5 或 ↑ ↓ 切换氛围（换歌后恢复为跟随封面）
+//! 拖动底部波形跳转，空格播放/暂停，← → 快退/快进 5 秒，- / = 调音量，
+//! S 切换风格，L 开关歌词，M 换播放模式，Ctrl+F 搜索（回车搜全站），F5 刷新歌单，
+//! 1~5 或 ↑ ↓ 切换氛围（换歌后恢复为跟随封面）
 //!
 //! 默认连接网易云（应用内扫码登录）；`--demo` 用离线演示数据；`--shots` 只存截图
 
@@ -25,6 +26,7 @@ mod player;
 mod renderer;
 mod settings;
 mod shots;
+mod system;
 mod timeline;
 mod ui;
 mod view;
@@ -35,7 +37,9 @@ use layers::{Inputs, Outcome};
 use mood::MOODS;
 use renderer::Renderer;
 use settings::Settings;
+use souvlaki::{MediaControlEvent, SeekDirection};
 use std::{sync::Arc, time::{Duration, Instant}};
+use system::{SystemBridge, SystemEvent};
 use ui::Action;
 use view::View;
 use world::World;
@@ -44,7 +48,7 @@ use winit::{
     application::ApplicationHandler,
     dpi::{LogicalSize, PhysicalPosition, PhysicalSize},
     event::{ElementState, MouseButton, WindowEvent},
-    event_loop::{ActiveEventLoop, ControlFlow, EventLoop},
+    event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy},
     keyboard::{Key, NamedKey},
     window::{CursorIcon, Icon, ResizeDirection, Window, WindowId},
 };
@@ -63,11 +67,18 @@ fn main() {
     settings::log_crashes();
     let demo = std::env::args().any(|arg| arg == "--demo");
     let settings = if demo { Settings::default() } else { Settings::load() };
-    let mut world = if demo { World::demo() } else { World::netease(settings.quality) };
+    let mut world = if demo {
+        World::demo()
+    } else {
+        World::netease(settings.quality, settings.volume, settings.muted, settings.close_to_tray)
+    };
     world.book.enabled = settings.lyrics;
+    world.book.translation = settings.translation;
     world.player.mode = settings.mode;
-    let event_loop = EventLoop::new().expect("无法创建事件循环");
-    event_loop.run_app(&mut App::new(world, settings, demo)).expect("程序异常退出");
+    let event_loop = EventLoop::<SystemEvent>::with_user_event().build().expect("无法创建事件循环");
+    let proxy = event_loop.create_proxy();
+    system::install_tray_hooks(proxy.clone());
+    event_loop.run_app(&mut App::new(world, settings, demo, proxy)).expect("程序异常退出");
 }
 
 /// 窗口和它的画面。窗口要等系统通知后才能创建，所以 App 里存的是 Option。
@@ -78,10 +89,14 @@ struct Screen {
     renderer: Renderer,
     /// 把系统的鼠标事件翻译给能点的三层界面：歌单页、正在播放页、播放条
     inputs: [egui_winit::State; 3],
+    /// Win11 全局媒体键（SMTC）与系统托盘
+    system: SystemBridge,
+    visible: bool,
 }
 
 struct App {
     screen: Option<Screen>,
+    proxy: EventLoopProxy<SystemEvent>,
     world: World,
     view: View,
     settings: Settings,
@@ -102,12 +117,13 @@ struct App {
 }
 
 impl App {
-    fn new(world: World, settings: Settings, demo: bool) -> Self {
+    fn new(world: World, settings: Settings, demo: bool, proxy: EventLoopProxy<SystemEvent>) -> Self {
         let now = Instant::now();
         let mut view = View::new();
         view.start_frosted(settings.frosted);
         Self {
             screen: None,
+            proxy,
             world,
             view,
             settings,
@@ -126,6 +142,9 @@ impl App {
 
     fn redraw(&mut self) {
         let Some(screen) = &mut self.screen else { return };
+        if !screen.visible {
+            return;
+        }
         let now = Instant::now();
         let dt = (now - self.last_frame).as_secs_f32();
         self.last_frame = now;
@@ -166,6 +185,37 @@ impl App {
         }
     }
 
+    fn active_playlist(&self) -> Option<usize> {
+        self.view.browse.current.playlist().or(Some(self.view.browse.home))
+    }
+
+    fn show_window(&mut self) {
+        if let Some(screen) = &mut self.screen {
+            screen.visible = true;
+            screen.window.set_visible(true);
+            screen.window.set_minimized(false);
+            screen.window.focus_window();
+            screen.window.request_redraw();
+        }
+        self.awake = true;
+        self.world.on_window_focused(self.active_playlist());
+    }
+
+    fn hide_to_tray(&mut self) {
+        if let Some(screen) = &mut self.screen {
+            screen.visible = false;
+            screen.window.set_visible(false);
+        }
+    }
+
+    fn request_close(&mut self) {
+        if self.world.close_to_tray {
+            self.hide_to_tray();
+        } else {
+            self.closing = true;
+        }
+    }
+
     fn act(&mut self, action: Action) {
         perform(&mut self.world, &mut self.view, &action);
         match action {
@@ -176,6 +226,28 @@ impl App {
             Action::Mode(mode) => self.remember(|settings| settings.mode = mode),
             Action::Frosted(frosted) => self.remember(|settings| settings.frosted = frosted),
             Action::Lyrics(on) => self.remember(|settings| settings.lyrics = on),
+            Action::Translation(on) => {
+                self.world.book.translation = on;
+                self.remember(|settings| settings.translation = on);
+            }
+            Action::Volume(v) => {
+                self.world.set_volume(v);
+                let (vol, muted) = (self.world.volume, self.world.muted);
+                self.remember(|s| {
+                    s.volume = vol;
+                    s.muted = muted;
+                });
+            }
+            Action::ToggleMute => {
+                self.world.toggle_mute();
+                let muted = self.world.muted;
+                self.remember(|s| s.muted = muted);
+            }
+            Action::CloseToTray(on) => {
+                self.world.close_to_tray = on;
+                self.remember(|s| s.close_to_tray = on);
+                self.world.notify(if on { "点关闭按钮时将隐藏到右下角托盘" } else { "点关闭按钮时将直接退出" }, 2.6);
+            }
             Action::Quality(quality) => {
                 self.world.set_quality(quality);
                 self.remember(|settings| settings.quality = quality);
@@ -193,8 +265,14 @@ impl App {
                 let frosted = self.view.frosted();
                 let maximized = self.view.maximized;
                 self.settings = Settings::load();
-                let mut world = World::netease(self.settings.quality);
+                let mut world = World::netease(
+                    self.settings.quality,
+                    self.settings.volume,
+                    self.settings.muted,
+                    self.settings.close_to_tray,
+                );
                 world.book.enabled = self.settings.lyrics;
+                world.book.translation = self.settings.translation;
                 world.player.mode = self.settings.mode;
                 self.world = world;
                 self.view = View::new();
@@ -203,7 +281,11 @@ impl App {
                 self.demo = false;
             }
             Action::RetryQr => self.world.retry_qr(),
-            Action::Refresh => self.world.refresh(),
+            Action::Refresh => {
+                let active = self.active_playlist();
+                self.world.refresh(active, false);
+            }
+            Action::RefreshPlaylist(index) => self.world.refresh_playlist(index),
             Action::Logout => {
                 self.world.logout();
                 self.view.browse = browse::Browse::new();
@@ -214,7 +296,7 @@ impl App {
                 }
             }
             Action::Maximize => self.toggle_maximize(),
-            Action::Close => self.closing = true,
+            Action::Close => self.request_close(),
             _ => {}
         }
     }
@@ -275,9 +357,13 @@ impl App {
 
     fn key(&mut self, key: Key<&str>, repeat: bool) {
         if self.ctrl {
-            if matches!(key, Key::Character("f" | "F")) {
-                self.view.set_expanded(false);
-                self.view.find = true;
+            match key {
+                Key::Character("f" | "F") => {
+                    self.view.set_expanded(false);
+                    self.view.find = true;
+                }
+                Key::Character("r" | "R") if !repeat => self.act(Action::Refresh),
+                _ => {}
             }
             return;
         }
@@ -285,10 +371,13 @@ impl App {
             return; // 交给搜索框
         }
         match key {
-            // 快进快退可以按住不放，其他键只响应第一下
+            // 快进快退和音量可以按住不放，其他键只响应第一下
             Key::Named(NamedKey::ArrowRight) => self.world.player.skip(5.0),
             Key::Named(NamedKey::ArrowLeft) => self.world.player.skip(-5.0),
+            Key::Character("-" | "_") => self.act(Action::Volume(self.world.volume - 0.05)),
+            Key::Character("=" | "+") => self.act(Action::Volume(self.world.volume + 0.05)),
             _ if repeat => {}
+            Key::Named(NamedKey::F5) => self.act(Action::Refresh),
             Key::Named(NamedKey::Escape) if self.view.expanded() => self.view.set_expanded(false),
             Key::Named(NamedKey::Escape) => self.act(Action::Search(String::new())),
             Key::Named(NamedKey::Space) => self.act(Action::Toggle),
@@ -308,7 +397,7 @@ impl App {
 }
 
 impl Screen {
-    fn new(event_loop: &ActiveEventLoop) -> Self {
+    fn new(event_loop: &ActiveEventLoop, proxy: EventLoopProxy<SystemEvent>) -> Self {
         let mut attributes = Window::default_attributes()
             .with_title("Tuns")
             .with_decorations(false)
@@ -329,6 +418,7 @@ impl Screen {
         apply_windows_chrome(&window);
         // 先把窗口类大/小图标和圆角全部设好再显示，避免 Win11 任务栏在首帧就锁死默认白板图标
         window.set_visible(true);
+        let system = SystemBridge::new(&window, proxy);
 
         let instance = Instance::new(InstanceDescriptor::new_without_display_handle());
         let surface = instance.create_surface(window.clone()).expect("无法创建画面");
@@ -351,7 +441,7 @@ impl Screen {
             let scale = Some(window.scale_factor() as f32);
             egui_winit::State::new(layer.ctx.clone(), egui::ViewportId::ROOT, &window, scale, None, None)
         });
-        Self { window, surface, config, renderer, inputs }
+        Self { window, surface, config, renderer, inputs, system, visible: true }
     }
 
     fn geometry(&self, view: &View) -> Geometry {
@@ -418,10 +508,46 @@ impl Screen {
     }
 }
 
-impl ApplicationHandler for App {
+impl ApplicationHandler<SystemEvent> for App {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.screen.is_none() {
-            self.screen = Some(Screen::new(event_loop));
+            self.screen = Some(Screen::new(event_loop, self.proxy.clone()));
+        }
+    }
+
+    fn user_event(&mut self, event_loop: &ActiveEventLoop, event: SystemEvent) {
+        self.awake = true;
+        match event {
+            SystemEvent::Media(media) => match media {
+                MediaControlEvent::Play if !self.world.player.playing => self.act(Action::Toggle),
+                MediaControlEvent::Pause if self.world.player.playing => self.act(Action::Toggle),
+                MediaControlEvent::Toggle => self.act(Action::Toggle),
+                MediaControlEvent::Next => self.act(Action::Next),
+                MediaControlEvent::Previous => self.act(Action::Previous),
+                MediaControlEvent::Stop if self.world.player.playing => self.act(Action::Toggle),
+                MediaControlEvent::SetPosition(pos) => self.world.player.seek(pos.0.as_secs_f32()),
+                MediaControlEvent::SeekBy(dir, dur) => {
+                    let delta = dur.as_secs_f32() * if matches!(dir, SeekDirection::Forward) { 1.0 } else { -1.0 };
+                    self.world.player.skip(delta);
+                }
+                _ => {}
+            },
+            SystemEvent::TrayToggleWindow => {
+                let shown = self.screen.as_ref().is_some_and(|s| s.visible && !s.window.is_minimized().unwrap_or(false));
+                if shown {
+                    self.hide_to_tray();
+                } else {
+                    self.show_window();
+                }
+            }
+            SystemEvent::TrayPlayPause => self.act(Action::Toggle),
+            SystemEvent::TrayPrevious => self.act(Action::Previous),
+            SystemEvent::TrayNext => self.act(Action::Next),
+            SystemEvent::TrayShow => self.show_window(),
+            SystemEvent::TrayQuit => {
+                self.closing = true;
+                event_loop.exit();
+            }
         }
     }
 
@@ -443,7 +569,12 @@ impl ApplicationHandler for App {
             }
         }
         match event {
-            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::CloseRequested => {
+                self.request_close();
+                if self.closing {
+                    event_loop.exit();
+                }
+            }
             WindowEvent::Resized(size) => {
                 if let Some(screen) = &mut self.screen {
                     self.view.maximized = screen.window.is_maximized();
@@ -462,7 +593,8 @@ impl ApplicationHandler for App {
                 self.mouse_button(state == ElementState::Pressed)
             }
             WindowEvent::CursorLeft { .. } => self.view.hover = None,
-            // 切到别的程序时，可能收不到松开鼠标的通知
+            // 切回窗口时静默同步歌单；切走时松开拖动状态
+            WindowEvent::Focused(true) => self.world.on_window_focused(self.active_playlist()),
             WindowEvent::Focused(false) => self.mouse_button(false),
             WindowEvent::ModifiersChanged(modifiers) => self.ctrl = modifiers.state().control_key(),
             WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
@@ -479,27 +611,33 @@ impl ApplicationHandler for App {
             return;
         }
         let now = Instant::now();
-        let fast = self.awake
-            || self.view.busy()
-            || self.screen.as_ref().is_some_and(|screen| screen.renderer.layers.moving(self.view.expanded()));
+        let visible = self.screen.as_ref().is_some_and(|s| s.visible);
+        let fast = visible
+            && (self.awake
+                || self.view.busy()
+                || self.screen.as_ref().is_some_and(|screen| screen.renderer.layers.moving(self.view.expanded())));
         // 动画刚开始时，不必等完上一个慢帧
         if fast {
             self.next_frame = self.next_frame.min(now + FAST_FRAME);
         }
         if now >= self.next_frame {
-            // 播放队列和网易云/音频事件在这里推进，不依赖画面
+            // 播放队列和网易云/音频事件在这里推进，窗口隐藏在托盘时也照常接歌
             self.world.tick((now - self.last_tick).as_secs_f32(), self.view.dragging);
             self.last_tick = now;
             self.awake = false;
-            self.next_frame = now
-                + match (fast, self.view.raining()) {
-                    (true, _) => FAST_FRAME,
-                    (_, true) => RAIN_FRAME,
-                    _ => IDLE_FRAME,
-                };
-            if let Some(screen) = &self.screen {
-                screen.window.request_redraw();
+            if let Some(screen) = &mut self.screen {
+                screen.system.sync(&self.world);
+                if screen.visible {
+                    screen.window.request_redraw();
+                }
             }
+            self.next_frame = now
+                + match (visible, fast, self.view.raining()) {
+                    (false, ..) => Duration::from_millis(120),
+                    (true, true, _) => FAST_FRAME,
+                    (true, false, true) => RAIN_FRAME,
+                    (true, false, false) => IDLE_FRAME,
+                };
         }
         event_loop.set_control_flow(ControlFlow::WaitUntil(self.next_frame));
     }
@@ -541,7 +679,12 @@ fn perform(world: &mut World, view: &mut View, action: &Action) {
                 view.set_expanded(true); // 歌词在播放页里
             }
         }
-        Action::Demo
+        Action::RefreshPlaylist(_)
+        | Action::Translation(_)
+        | Action::Volume(_)
+        | Action::ToggleMute
+        | Action::CloseToTray(_)
+        | Action::Demo
         | Action::ConnectNetease
         | Action::RetryQr
         | Action::Refresh

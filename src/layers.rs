@@ -199,6 +199,8 @@ impl Layers {
                 link_tag(&world.link),
                 world.quality as usize as f32,
                 world.library.cloud_loading as u8 as f32,
+                world.book.translation as u8 as f32,
+                world.close_to_tray as u8 as f32,
             ];
             self.library.update(gpu, &targets[0], inputs.library, content(browse.stamp as usize, motion), |ui| {
                 let page = ui::library(ui, &scene);
@@ -234,7 +236,12 @@ impl Layers {
             cursors[1] = self.playing.cursor;
 
             if view.words.value > 0.0 {
-                let lyrics = [view.verse.value, view.verse_age.min(1.0), notice_id(&world.book.lyrics)];
+                let lyrics = [
+                    view.verse.value,
+                    view.verse_age.min(1.0),
+                    notice_id(&world.book.lyrics),
+                    world.book.translation as u8 as f32,
+                ];
                 if style < 1.0 {
                     // 用很低的分辨率排版，得到真正的像素字
                     let mut input = blank_input(g);
@@ -260,6 +267,8 @@ impl Layers {
             view.maximized as u8 as f32,
             player.buffering as u8 as f32,
             player.trial as u8 as f32,
+            (world.volume * 100.0).round(),
+            world.muted as u8 as f32,
             notice_tag(&world.notice),
         ];
         if style > 0.0 {

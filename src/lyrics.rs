@@ -1,7 +1,7 @@
 //! 歌词：优先读取网易云原生同步歌词并缓存，找不到时回退到公开歌词库 LRCLIB。
 
-use crate::{library::Song, netease::Session};
-use serde_json::Value;
+use crate::{library::Song, netease::{NeteaseLyric, Session}};
+use serde_json::{Value, json};
 use std::{
     collections::hash_map::DefaultHasher,
     hash::{Hash, Hasher},
@@ -18,6 +18,8 @@ pub struct Line {
     /// 从第几秒开始唱
     pub at: f32,
     pub text: String,
+    /// 可选中文翻译（网易云 tlyric 按时间戳对齐）
+    pub trans: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -53,6 +55,18 @@ impl Lyrics {
         }
     }
 
+    /// 返回（原文, 可选翻译）对，供磨砂风双语歌词排版使用
+    pub fn paired_lines(&self, show_trans: bool) -> Vec<(&str, Option<&str>)> {
+        match self {
+            Lyrics::Synced(lines) => lines
+                .iter()
+                .map(|line| (line.text.as_str(), if show_trans { line.trans.as_deref() } else { None }))
+                .collect(),
+            Lyrics::Plain(lines) => lines.iter().map(|s| (s.as_str(), None)).collect(),
+            _ => Vec::new(),
+        }
+    }
+
     /// 此刻唱到第几句（可以有小数）。没有时间的歌词按播放进度大致滚动
     pub fn place(&self, position: f32, progress: f32) -> f32 {
         match self {
@@ -66,6 +80,8 @@ impl Lyrics {
 
 pub struct Book {
     pub enabled: bool,
+    /// 磨砂风里是否一并显示翻译歌词
+    pub translation: bool,
     pub lyrics: Lyrics,
     /// 正在显示哪首歌的歌词
     song: Option<Key>,
@@ -104,7 +120,7 @@ impl Book {
             });
             (ask, told)
         });
-        Self { enabled: false, lyrics: Lyrics::Off, song: None, remote }
+        Self { enabled: false, translation: true, lyrics: Lyrics::Off, song: None, remote }
     }
 
     pub fn tick(&mut self, song: Option<&Song>) {
@@ -138,23 +154,24 @@ impl Book {
 fn made_up(seconds: u32) -> Lyrics {
     let lines = ["湖面还没有醒来", "灯塔先眨了眨眼", "有一只小船经过", "把月光推向岸边", "", "风翻过芦苇的时候", "我听见远处的山", "正慢慢地、慢慢地唱歌"];
     let count = seconds / 6;
-    Lyrics::Synced((0..count).map(|i| Line { at: i as f32 * 6.0, text: lines[i as usize % lines.len()].into() }).collect())
+    Lyrics::Synced((0..count).map(|i| Line { at: i as f32 * 6.0, text: lines[i as usize % lines.len()].into(), trans: None }).collect())
 }
 
 fn find(session: &Session, key: &Key) -> Lyrics {
-    // 1. 优先读网易云歌词缓存或直接查网易云
+    // 1. 优先读网易云双语歌词缓存或直接查网易云
     if key.db > 0 {
         let ncm_cache = ncm_cache_path(key.db);
-        if let Some(saved) = ncm_cache.as_ref().and_then(|p| std::fs::read_to_string(p).ok()) {
-            return parse_ncm(&saved);
+        if let Some(saved) = ncm_cache.as_ref().and_then(|p| std::fs::read(p).ok()).and_then(|b| serde_json::from_slice::<Value>(&b).ok()) {
+            return parse_ncm_cached(&saved);
         }
-        if let Ok(Some(text)) = session.lyric(key.db) {
-            let parsed = if text.is_empty() { Lyrics::Instrumental } else { parse_ncm(&text) };
+        if let Ok(Some(NeteaseLyric { main, trans })) = session.lyric(key.db) {
+            let parsed = if main.is_empty() { Lyrics::Instrumental } else { parse_ncm(&main, trans.as_deref()) };
             if !matches!(parsed, Lyrics::Missing)
                 && let Some(path) = ncm_cache
             {
                 let _ = path.parent().map(std::fs::create_dir_all);
-                let _ = std::fs::write(path, if text.is_empty() { "__INSTRUMENTAL__" } else { &text });
+                let data = json!({ "instrumental": main.is_empty(), "main": main, "trans": trans });
+                let _ = std::fs::write(path, data.to_string());
             }
             if !matches!(parsed, Lyrics::Missing) {
                 return parsed;
@@ -180,20 +197,48 @@ fn find(session: &Session, key: &Key) -> Lyrics {
     }
 }
 
-fn parse_ncm(text: &str) -> Lyrics {
-    if text == "__INSTRUMENTAL__" {
+fn parse_ncm_cached(value: &Value) -> Lyrics {
+    if value["instrumental"].as_bool() == Some(true) {
         return Lyrics::Instrumental;
     }
-    let timed = parse(text);
+    let main = value["main"].as_str().unwrap_or("");
+    let trans = value["trans"].as_str();
+    parse_ncm(main, trans)
+}
+
+fn parse_ncm(main: &str, trans: Option<&str>) -> Lyrics {
+    let mut timed = parse(main);
     if !timed.is_empty() {
+        if let Some(t) = trans {
+            merge_translation(&mut timed, t);
+        }
         return Lyrics::Synced(timed);
     }
-    let plain: Vec<String> = text.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect();
+    let plain: Vec<String> = main.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect();
     if !plain.is_empty() { Lyrics::Plain(plain) } else { Lyrics::Missing }
 }
 
+/// 按时间戳（±0.5 秒内最近一句）把网易云中文翻译配对到原文行
+fn merge_translation(lines: &mut [Line], trans_lrc: &str) {
+    let trans_lines = parse(trans_lrc);
+    for t in trans_lines {
+        let text = t.text.trim();
+        if text.is_empty() {
+            continue;
+        }
+        if let Some(target) = lines
+            .iter_mut()
+            .filter(|l| !l.text.trim().is_empty() && (l.at - t.at).abs() <= 0.5)
+            .min_by(|a, b| (a.at - t.at).abs().total_cmp(&(b.at - t.at).abs()))
+            && target.text.trim() != text
+        {
+            target.trans = Some(text.to_string());
+        }
+    }
+}
+
 fn ncm_cache_path(db: i64) -> Option<PathBuf> {
-    Some(dirs::cache_dir()?.join("tuns").join("cache").join("lyrics").join(format!("ncm_{db}.lrc")))
+    Some(dirs::cache_dir()?.join("tuns").join("cache").join("lyrics").join(format!("ncm_{db}.json")))
 }
 
 /// 先按完整信息精确查找，再放宽到歌名加歌手
@@ -271,7 +316,7 @@ fn parse(text: &str) -> Vec<Line> {
             times.push(time);
             rest = after.trim_start();
         }
-        lines.extend(times.into_iter().map(|at| Line { at, text: rest.to_string() }));
+        lines.extend(times.into_iter().map(|at| Line { at, text: rest.to_string(), trans: None }));
     }
     lines.sort_by(|a, b| a.at.total_cmp(&b.at));
     lines
@@ -286,17 +331,26 @@ fn cache_path(key: &Key) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
 
     #[test]
     fn reads_timed_lyrics() {
         let lines = parse("[ar:某人]\n[00:12.50]第二句\n[00:01.00][01:05.25] 第一句\n没有时间的行\n[00:20.00]");
         let expected = [(1.0, "第一句"), (12.5, "第二句"), (20.0, ""), (65.25, "第一句")];
-        assert_eq!(lines, expected.map(|(at, text)| Line { at, text: text.into() }));
+        assert_eq!(lines, expected.map(|(at, text)| Line { at, text: text.into(), trans: None }));
         let lyrics = Lyrics::Synced(lines);
         assert_eq!(lyrics.place(0.0, 0.0), 0.0);
         assert_eq!(lyrics.place(12.3, 0.0), 1.0);
         assert_eq!(lyrics.place(999.0, 1.0), 3.0);
+    }
+
+    #[test]
+    fn merges_translated_lyrics_by_timestamp() {
+        let lyrics = parse_ncm(
+            "[00:01.00]Hello world\n[00:05.20]Good night",
+            Some("[00:01.05]你好世界\n[00:05.20]晚安"),
+        );
+        assert_eq!(lyrics.paired_lines(true), vec![("Hello world", Some("你好世界")), ("Good night", Some("晚安"))]);
+        assert_eq!(lyrics.paired_lines(false), vec![("Hello world", None), ("Good night", None)]);
     }
 
     #[test]
