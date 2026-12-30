@@ -1,28 +1,39 @@
 //! 歌曲和歌单。
 
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::{HashMap, HashSet},
+    path::PathBuf,
+};
 use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Song {
-    /// 歌曲唯一编号（网易云 song id）；同一首歌在不同歌单里编号相同
+    /// 歌曲唯一编号（网易云为正数 song id，本地文件为负数路径哈希）
     pub db: i64,
     pub title: String,
     pub artist: String,
     pub album: String,
     pub seconds: u32,
     pub liked: bool,
-    /// 专辑封面图链接（演示模式为 None，走程序生成的像素风景）
+    /// 专辑封面图链接（网易云曲目提供）
     pub cover_url: Option<String>,
+    /// 本地音频文件路径（本地曲目提供，可直接离线解码、读内嵌封面与同名 .lrc）
+    pub local_path: Option<PathBuf>,
 }
 
 impl Song {
-    /// 同一张专辑共用封面；有真实封面链接时优先用链接做键，避免空专辑名撞车
+    /// 同一张专辑共用封面
     pub fn cover(&self) -> String {
         if let Some(url) = &self.cover_url
             && !url.is_empty()
         {
             return url.clone();
+        }
+        if let Some(path) = &self.local_path {
+            if !self.album.is_empty() {
+                return format!("local:{}|{}", self.artist, self.album);
+            }
+            return format!("local:{}", path.to_string_lossy());
         }
         format!("{}|{}", self.artist, self.album)
     }
@@ -69,13 +80,20 @@ impl Library {
         self.songs.len() - 1
     }
 
-    /// 收下最新的歌单目录：改名、添加新歌单，已有歌单的位置不变
+    /// 收下最新的歌单目录：改名、添加新歌单，已有歌单的位置不变；网易云歌单排在本地歌单前面
     pub fn catalogue(&mut self, fresh: Vec<Playlist>) {
         for list in fresh {
             match self.playlists.iter_mut().find(|old| old.id == list.id) {
                 Some(old) if old.name == list.name => continue,
                 Some(old) => old.name = list.name,
-                None => self.playlists.push(list),
+                None => {
+                    let at = self
+                        .playlists
+                        .iter()
+                        .position(|old| old.id.starts_with(crate::local::LOCAL_PREFIX))
+                        .unwrap_or(self.playlists.len());
+                    self.playlists.insert(at, list);
+                }
             }
             self.version += 1;
         }
@@ -87,6 +105,26 @@ impl Library {
             (list.songs, list.loaded) = (songs, true);
             self.version += 1;
         }
+    }
+
+    /// 替换全部本地文件夹歌单（不影响网易云歌单）
+    pub fn replace_local(&mut self, prefix: &str, fresh: Vec<(Playlist, Vec<Song>)>) {
+        self.playlists.retain(|list| !list.id.starts_with(prefix));
+        for (mut list, songs) in fresh {
+            list.songs = songs.into_iter().map(|song| self.add(song)).collect();
+            list.loaded = true;
+            self.playlists.push(list);
+        }
+        self.version += 1;
+    }
+
+    /// 移除全部网易云歌单（退出登录时保留本地歌单）
+    pub fn clear_remote(&mut self, local_prefix: &str) {
+        self.playlists.retain(|list| list.id.starts_with(local_prefix));
+        self.cloud_query.clear();
+        self.cloud_results.clear();
+        self.cloud_loading = false;
+        self.version += 1;
     }
 
     /// 记录全站搜索的结果
@@ -164,6 +202,7 @@ impl Library {
             seconds,
             liked: i % 4 == 1,
             cover_url: None,
+            local_path: None,
         };
         let songs: Vec<Song> = songs.into_iter().enumerate().map(song).collect();
         let lists: [(&str, &[usize]); 3] = [

@@ -3,7 +3,10 @@
 //! 真实进度与播完回报，以及真实 56 段 RMS 波形计算。
 
 use crate::{netease::Session, player::BARS, settings::Quality};
-use rodio::{Decoder, OutputStream, Sink, Source};
+use rodio::{
+    Decoder, OutputStream, OutputStreamHandle, Sink, Source,
+    cpal::traits::{DeviceTrait, HostTrait},
+};
 use std::{
     io::Cursor,
     path::{Path, PathBuf},
@@ -13,17 +16,18 @@ use std::{
         mpsc::{Receiver, Sender, channel},
     },
     thread,
-    time::{Duration, SystemTime},
+    time::{Duration, Instant, SystemTime},
 };
 
 const CACHE_LIMIT_BYTES: u64 = 500 * 1024 * 1024;
 const CACHE_TARGET_BYTES: u64 = 420 * 1024 * 1024;
+const DEVICE_POLL_INTERVAL: Duration = Duration::from_millis(400);
 const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36";
 
 /// 发给音频引擎的指令
 #[derive(Debug)]
 pub enum AudioCmd {
-    Play { db: i64, quality: Quality },
+    Play { db: i64, quality: Quality, local: Option<PathBuf> },
     Prefetch { db: i64, quality: Quality },
     Pause,
     Resume,
@@ -41,17 +45,18 @@ pub enum EngineEvent {
     Ended { ticket: u64 },
     Unavailable { ticket: u64, reason: String },
     Waveform { db: i64, bars: Vec<f32> },
+    OutputChanged(String),
     Error(String),
 }
 
 enum InternalCmd {
     User(AudioCmd, u64),
-    Loaded { ticket: u64, bytes: Vec<u8>, trial: bool },
+    Loaded { ticket: u64, bytes: Arc<[u8]>, trial: bool },
     Failed { ticket: u64, reason: String },
 }
 
 enum LoaderJob {
-    Play { ticket: u64, db: i64, quality: Quality },
+    Play { ticket: u64, db: i64, quality: Quality, local: Option<PathBuf> },
     Prefetch { db: i64, quality: Quality },
 }
 
@@ -66,7 +71,7 @@ impl Engine {
         let (cmd_tx, cmd_rx) = channel::<InternalCmd>();
         let (evt_tx, evt_rx) = channel::<EngineEvent>();
         let (load_tx, load_rx) = channel::<LoaderJob>();
-        let (wave_tx, wave_rx) = channel::<(i64, Vec<u8>)>();
+        let (wave_tx, wave_rx) = channel::<(i64, Arc<[u8]>)>();
         let ticket = Arc::new(AtomicU64::new(0));
 
         // 波形计算线程（不阻塞下载也不阻塞播放）
@@ -84,10 +89,10 @@ impl Engine {
         Self { cmd_tx, events: evt_rx, ticket }
     }
 
-    /// 播放指定网易云歌曲，返回本次播放的递增编号（用于过滤过期消息）
-    pub fn play(&self, db: i64, quality: Quality) -> u64 {
+    /// 播放指定网易云或本地歌曲，返回本次播放的递增编号（用于过滤过期消息）
+    pub fn play(&self, db: i64, quality: Quality, local: Option<PathBuf>) -> u64 {
         let t = self.ticket.fetch_add(1, Ordering::SeqCst) + 1;
-        let _ = self.cmd_tx.send(InternalCmd::User(AudioCmd::Play { db, quality }, t));
+        let _ = self.cmd_tx.send(InternalCmd::User(AudioCmd::Play { db, quality, local }, t));
         t
     }
 
@@ -117,35 +122,155 @@ impl Engine {
     }
 }
 
-fn audio_worker(cmd_rx: Receiver<InternalCmd>, load_tx: Sender<LoaderJob>, evt_tx: Sender<EngineEvent>, mut volume: f32) {
-    let stream = match OutputStream::try_default() {
-        Ok(pair) => Some(pair),
+#[derive(Clone, PartialEq, Eq)]
+struct OutputKey {
+    name: String,
+    channels: u16,
+    sample_rate: u32,
+}
+
+fn default_output() -> Option<(rodio::cpal::Device, OutputKey)> {
+    let device = rodio::cpal::default_host().default_output_device()?;
+    let name = device.name().ok()?;
+    let cfg = device.default_output_config().ok();
+    let key = OutputKey {
+        name,
+        channels: cfg.as_ref().map_or(0, |c| c.channels()),
+        sample_rate: cfg.as_ref().map_or(0, |c| c.sample_rate().0),
+    };
+    Some((device, key))
+}
+
+fn open_initial_output(evt_tx: &Sender<EngineEvent>) -> (Option<(OutputStream, OutputStreamHandle)>, Option<OutputKey>) {
+    if let Some((device, key)) = default_output()
+        && let Ok(pair) = OutputStream::try_from_device(&device)
+    {
+        return (Some(pair), Some(key));
+    }
+    match OutputStream::try_default() {
+        Ok(pair) => (Some(pair), default_output().map(|(_, key)| key)),
         Err(err) => {
             let _ = evt_tx.send(EngineEvent::Error(format!("无法打开音频输出设备：{err}")));
-            None
+            (None, None)
         }
+    }
+}
+
+fn build_sink(
+    handle: &OutputStreamHandle,
+    bytes: &Arc<[u8]>,
+    volume: f32,
+    seek_to: Option<f32>,
+    want_playing: bool,
+) -> Result<(Sink, Option<f32>), String> {
+    let source = Decoder::new(Cursor::new(bytes.clone())).map_err(|err| format!("音频解码失败：{err}"))?;
+    let duration = source.total_duration().map(|d| d.as_secs_f32());
+    let new_sink = Sink::try_new(handle).map_err(|err| format!("无法创建播放通道：{err}"))?;
+    if let Some(sec) = seek_to.filter(|&s| s > 0.05) {
+        // 先静音再跳转，切设备续播时避免开头冒出几毫秒杂音
+        new_sink.set_volume(0.0);
+        new_sink.append(source);
+        let _ = new_sink.try_seek(Duration::from_secs_f32(sec));
+        new_sink.set_volume(volume);
+    } else {
+        new_sink.set_volume(volume);
+        new_sink.append(source);
+    }
+    if !want_playing {
+        new_sink.pause();
+    }
+    Ok((new_sink, duration))
+}
+
+/// 检查系统默认输出设备是否变化（插拔耳机、蓝牙切换、任务栏切输出），自动无感迁移流到新设备
+#[allow(clippy::too_many_arguments)]
+fn sync_output_device(
+    stream: &mut Option<(OutputStream, OutputStreamHandle)>,
+    active_output: &mut Option<OutputKey>,
+    sink: &mut Option<Sink>,
+    current_bytes: Option<&Arc<[u8]>>,
+    active_ticket: Option<u64>,
+    volume: f32,
+    want_playing: bool,
+    pending_seek: &mut Option<f32>,
+    last_pos: &mut f32,
+    evt_tx: &Sender<EngineEvent>,
+    notify: bool,
+) {
+    let Some((device, key)) = default_output() else {
+        if stream.is_some() {
+            if let Some(s) = sink.take() {
+                *last_pos = s.get_pos().as_secs_f32();
+                s.stop();
+            }
+            *pending_seek = Some(*last_pos);
+            *stream = None;
+            *active_output = None;
+        }
+        return;
     };
+    if stream.is_some() && active_output.as_ref() == Some(&key) {
+        return;
+    }
+
+    let resume_pos = sink.as_ref().map(|s| s.get_pos().as_secs_f32()).or(*pending_seek).unwrap_or(*last_pos);
+    *last_pos = resume_pos;
+    if let Some(s) = sink.take() {
+        s.stop();
+    }
+    *stream = None;
+
+    match OutputStream::try_from_device(&device) {
+        Ok((new_stream, handle)) => {
+            if let (Some(_), Some(bytes)) = (active_ticket, current_bytes)
+                && let Ok((rebuilt, _)) = build_sink(&handle, bytes, volume, Some(resume_pos), want_playing)
+            {
+                *sink = Some(rebuilt);
+                *pending_seek = None;
+            }
+            *stream = Some((new_stream, handle));
+            let changed = active_output.as_ref() != Some(&key);
+            *active_output = Some(key.clone());
+            if notify && changed {
+                let _ = evt_tx.send(EngineEvent::OutputChanged(key.name));
+            }
+        }
+        Err(_) => {
+            // 新设备（例如刚连上的蓝牙耳机）可能还在初始化，保留进度待下一次轮询重连
+            *active_output = None;
+            *pending_seek = Some(resume_pos);
+        }
+    }
+}
+
+fn audio_worker(cmd_rx: Receiver<InternalCmd>, load_tx: Sender<LoaderJob>, evt_tx: Sender<EngineEvent>, mut volume: f32) {
+    let (mut stream, mut active_output) = open_initial_output(&evt_tx);
     let mut sink: Option<Sink> = None;
+    let mut current_bytes: Option<Arc<[u8]>> = None;
     let mut current_ticket: u64 = 0;
     let mut current_db: i64 = 0;
     let mut active_ticket: Option<u64> = None;
     let mut want_playing = false;
     let mut pending_seek: Option<f32> = None;
+    let mut last_pos: f32 = 0.0;
+    let mut last_device_check = Instant::now();
 
     loop {
         match cmd_rx.recv_timeout(Duration::from_millis(80)) {
             Ok(InternalCmd::User(cmd, ticket)) => match cmd {
-                AudioCmd::Play { db, quality } => {
+                AudioCmd::Play { db, quality, local } => {
                     current_ticket = ticket;
                     current_db = db;
+                    current_bytes = None;
                     active_ticket = None;
                     want_playing = true;
                     pending_seek = None;
+                    last_pos = 0.0;
                     if let Some(s) = sink.take() {
                         s.stop();
                     }
                     let _ = evt_tx.send(EngineEvent::Buffering { ticket });
-                    let _ = load_tx.send(LoaderJob::Play { ticket, db, quality });
+                    let _ = load_tx.send(LoaderJob::Play { ticket, db, quality, local });
                 }
                 AudioCmd::Prefetch { db, quality } => {
                     let _ = load_tx.send(LoaderJob::Prefetch { db, quality });
@@ -164,6 +289,7 @@ fn audio_worker(cmd_rx: Receiver<InternalCmd>, load_tx: Sender<LoaderJob>, evt_t
                 }
                 AudioCmd::Seek(seconds) => {
                     let target = seconds.max(0.0);
+                    last_pos = target;
                     if let Some(s) = &sink {
                         let _ = s.try_seek(Duration::from_secs_f32(target));
                     } else {
@@ -178,9 +304,11 @@ fn audio_worker(cmd_rx: Receiver<InternalCmd>, load_tx: Sender<LoaderJob>, evt_t
                 }
                 AudioCmd::Stop => {
                     current_ticket = ticket;
+                    current_bytes = None;
                     active_ticket = None;
                     want_playing = false;
                     pending_seek = None;
+                    last_pos = 0.0;
                     if let Some(s) = sink.take() {
                         s.stop();
                     }
@@ -190,34 +318,33 @@ fn audio_worker(cmd_rx: Receiver<InternalCmd>, load_tx: Sender<LoaderJob>, evt_t
                 if ticket != current_ticket {
                     continue;
                 }
+                sync_output_device(
+                    &mut stream,
+                    &mut active_output,
+                    &mut sink,
+                    None,
+                    None,
+                    volume,
+                    want_playing,
+                    &mut pending_seek,
+                    &mut last_pos,
+                    &evt_tx,
+                    false,
+                );
+                last_device_check = Instant::now();
+                current_bytes = Some(bytes.clone());
                 let Some((_, handle)) = &stream else {
                     let _ = evt_tx.send(EngineEvent::Error("没有可用的音频输出设备".into()));
                     continue;
                 };
-                match Decoder::new(Cursor::new(bytes)) {
-                    Ok(source) => {
-                        let duration = source.total_duration().map(|d| d.as_secs_f32());
-                        match Sink::try_new(handle) {
-                            Ok(new_sink) => {
-                                new_sink.set_volume(volume);
-                                new_sink.append(source);
-                                if let Some(sec) = pending_seek.take() {
-                                    let _ = new_sink.try_seek(Duration::from_secs_f32(sec));
-                                }
-                                if !want_playing {
-                                    new_sink.pause();
-                                }
-                                sink = Some(new_sink);
-                                active_ticket = Some(ticket);
-                                let _ = evt_tx.send(EngineEvent::Started { ticket, db: current_db, duration, trial });
-                            }
-                            Err(err) => {
-                                let _ = evt_tx.send(EngineEvent::Error(format!("无法创建播放通道：{err}")));
-                            }
-                        }
+                match build_sink(handle, &bytes, volume, pending_seek.take(), want_playing) {
+                    Ok((new_sink, duration)) => {
+                        sink = Some(new_sink);
+                        active_ticket = Some(ticket);
+                        let _ = evt_tx.send(EngineEvent::Started { ticket, db: current_db, duration, trial });
                     }
-                    Err(err) => {
-                        let _ = evt_tx.send(EngineEvent::Unavailable { ticket, reason: format!("音频解码失败：{err}") });
+                    Err(reason) => {
+                        let _ = evt_tx.send(EngineEvent::Unavailable { ticket, reason });
                     }
                 }
             }
@@ -230,15 +357,36 @@ fn audio_worker(cmd_rx: Receiver<InternalCmd>, load_tx: Sender<LoaderJob>, evt_t
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
         }
 
+        // 周期检测 Windows 默认播放设备变化，插拔耳机立即自动切换输出通道
+        if last_device_check.elapsed() >= DEVICE_POLL_INTERVAL {
+            last_device_check = Instant::now();
+            sync_output_device(
+                &mut stream,
+                &mut active_output,
+                &mut sink,
+                current_bytes.as_ref(),
+                active_ticket,
+                volume,
+                want_playing,
+                &mut pending_seek,
+                &mut last_pos,
+                &evt_tx,
+                true,
+            );
+        }
+
         // 定期汇报真实播放进度，并检测曲目自然播完
         if let (Some(ticket), Some(s)) = (active_ticket, &sink) {
             if s.empty() {
                 active_ticket = None;
+                current_bytes = None;
                 let _ = evt_tx.send(EngineEvent::Ended { ticket });
             } else {
+                let pos = s.get_pos().as_secs_f32();
+                last_pos = pos;
                 let _ = evt_tx.send(EngineEvent::Progress {
                     ticket,
-                    position: s.get_pos().as_secs_f32(),
+                    position: pos,
                     playing: !s.is_paused(),
                 });
             }
@@ -250,7 +398,7 @@ fn loader_worker(
     session: Session,
     rx: Receiver<LoaderJob>,
     cmd_tx: Sender<InternalCmd>,
-    wave_tx: Sender<(i64, Vec<u8>)>,
+    wave_tx: Sender<(i64, Arc<[u8]>)>,
     latest_ticket: Arc<AtomicU64>,
 ) {
     let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(30))).build().into();
@@ -261,10 +409,10 @@ fn loader_worker(
 
     while let Ok(first) = rx.recv() {
         // 如果队列里已经堆了更新的点歌请求，只处理最新的一条，旧的直接跳过
-        let mut play_job: Option<(u64, i64, Quality)> = None;
+        let mut play_job: Option<(u64, i64, Quality, Option<PathBuf>)> = None;
         let mut prefetch_job: Option<(i64, Quality)> = None;
         let mut absorb = |job: LoaderJob| match job {
-            LoaderJob::Play { ticket, db, quality } => play_job = Some((ticket, db, quality)),
+            LoaderJob::Play { ticket, db, quality, local } => play_job = Some((ticket, db, quality, local)),
             LoaderJob::Prefetch { db, quality } => prefetch_job = Some((db, quality)),
         };
         absorb(first);
@@ -272,15 +420,20 @@ fn loader_worker(
             absorb(more);
         }
 
-        if let Some((ticket, db, quality)) = play_job {
+        if let Some((ticket, db, quality, local)) = play_job {
             if ticket != latest_ticket.load(Ordering::SeqCst) {
                 continue;
             }
-            match fetch_audio(&agent, &session, audio_dir.as_deref(), db, quality) {
+            let loaded = match local {
+                Some(path) => std::fs::read(&path).map(|bytes| (bytes, false)).map_err(|e| format!("无法读取本地音频：{e}")),
+                None => fetch_audio(&agent, &session, audio_dir.as_deref(), db, quality),
+            };
+            match loaded {
                 Ok((bytes, trial)) => {
                     if ticket == latest_ticket.load(Ordering::SeqCst) {
-                        let _ = wave_tx.send((db, bytes.clone()));
-                        let _ = cmd_tx.send(InternalCmd::Loaded { ticket, bytes, trial });
+                        let shared: Arc<[u8]> = Arc::from(bytes);
+                        let _ = wave_tx.send((db, shared.clone()));
+                        let _ = cmd_tx.send(InternalCmd::Loaded { ticket, bytes: shared, trial });
                     }
                 }
                 Err(reason) => {
@@ -301,7 +454,7 @@ fn loader_worker(
             if ticket_before == latest_ticket.load(Ordering::SeqCst)
                 && let Ok((bytes, _)) = fetch_audio(&agent, &session, audio_dir.as_deref(), db, quality)
             {
-                let _ = wave_tx.send((db, bytes));
+                let _ = wave_tx.send((db, Arc::from(bytes)));
             }
         }
     }
@@ -392,7 +545,7 @@ fn prune_cache(dir: &Path, limit: u64, target: u64) {
     }
 }
 
-fn waveform_worker(rx: Receiver<(i64, Vec<u8>)>, evt_tx: Sender<EngineEvent>) {
+fn waveform_worker(rx: Receiver<(i64, Arc<[u8]>)>, evt_tx: Sender<EngineEvent>) {
     let dir = waveform_cache_dir();
     if let Some(dir) = &dir {
         let _ = std::fs::create_dir_all(dir);
@@ -408,7 +561,7 @@ fn waveform_worker(rx: Receiver<(i64, Vec<u8>)>, evt_tx: Sender<EngineEvent>) {
             let _ = evt_tx.send(EngineEvent::Waveform { db, bars });
             continue;
         }
-        if let Some(bars) = compute_waveform(&bytes) {
+        if let Some(bars) = compute_waveform(bytes) {
             if let Some(path) = cache
                 && let Ok(text) = serde_json::to_string(&bars)
             {
@@ -420,8 +573,8 @@ fn waveform_worker(rx: Receiver<(i64, Vec<u8>)>, evt_tx: Sender<EngineEvent>) {
 }
 
 /// 解码计算 56 段真实 RMS 能量波形：按实际解码样本分块统计，不依赖可能不准的时长元数据
-pub fn compute_waveform(bytes: &[u8]) -> Option<Vec<f32>> {
-    let source = Decoder::new(Cursor::new(bytes.to_vec())).ok()?;
+fn compute_waveform(bytes: Arc<[u8]>) -> Option<Vec<f32>> {
+    let source = Decoder::new(Cursor::new(bytes)).ok()?;
     let rate = source.sample_rate().max(1) as usize;
     let channels = source.channels().max(1) as usize;
     // 每 0.05 秒记一块能量（5 分钟歌仅 6000 个浮点数 ≈ 24 KB），最后再均匀映射到 56 根
@@ -498,7 +651,7 @@ mod tests {
             let v = ((i as f32 * 440.0 * std::f32::consts::TAU / rate as f32).sin() * amp * 32000.0) as i16;
             wav.extend_from_slice(&v.to_le_bytes());
         }
-        let bars = compute_waveform(&wav).expect("应能算出波形");
+        let bars = compute_waveform(Arc::from(wav)).expect("应能算出波形");
         assert_eq!(bars.len(), BARS);
         let first_half: f32 = bars[..BARS / 2].iter().sum::<f32>() / (BARS / 2) as f32;
         let second_half: f32 = bars[BARS / 2..].iter().sum::<f32>() / (BARS / 2) as f32;

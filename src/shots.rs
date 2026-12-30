@@ -45,7 +45,7 @@ pub fn save_all(dir: &str) {
         save(&mut studio, "2-expanding");
         studio.run(1.5);
         save(&mut studio, "3-playing");
-        studio.world.player.toggle();
+        studio.world.player.toggle(&studio.world.library);
         studio.view.controls.tap(Tap::Toggle);
         studio.run(0.13);
         save(&mut studio, "4-pausing");

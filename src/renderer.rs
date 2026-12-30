@@ -34,6 +34,8 @@ pub struct Renderer {
     wave: Texture,
     digits: Texture,
     haze: Texture,
+    /// 未分配的文字层共用的 1×1 全透明占位纹理
+    empty: TextureView,
     sampler: Sampler,
     scene: (RenderPipeline, BindGroup),
     shrink: (RenderPipeline, BindGroup),
@@ -45,7 +47,7 @@ pub struct Renderer {
 
 struct Sized {
     size: [u32; 2],
-    text: [TextureView; layers::COUNT],
+    text: [Option<TextureView>; layers::COUNT],
     bind: BindGroup,
 }
 
@@ -54,6 +56,7 @@ impl Renderer {
     pub fn new(adapter: &Adapter, target: TextureFormat) -> Self {
         let (device, queue) = pollster::block_on(adapter.request_device(&DeviceDescriptor {
             required_limits: adapter.limits(), // 放开贴图大小限制，大屏幕也能用
+            memory_hints: MemoryHints::MemoryUsage,
             ..Default::default()
         }))
         .expect("无法打开显卡设备");
@@ -76,6 +79,10 @@ impl Renderer {
         let wave = texture(&device, "wave", timeline::SIZE, TextureFormat::R8Uint, TextureUsages::COPY_DST);
         let digits = texture(&device, "digits", digits::SIZE, TextureFormat::R8Uint, TextureUsages::COPY_DST);
         let haze = texture(&device, "haze", HAZE, TextureFormat::Rgba8Unorm, TextureUsages::COPY_DST);
+        let empty_tex = texture(&device, "empty", [1, 1], layers::FORMAT, TextureUsages::COPY_DST);
+        let empty_layout = TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(4), rows_per_image: None };
+        queue.write_texture(empty_tex.as_image_copy(), &[0, 0, 0, 0], empty_layout, extent(1, 1));
+        let empty = view(&empty_tex);
         let sampler = device.create_sampler(&SamplerDescriptor {
             mag_filter: FilterMode::Linear,
             min_filter: FilterMode::Linear,
@@ -106,6 +113,7 @@ impl Renderer {
             wave,
             digits,
             haze,
+            empty,
             sampler,
             scene: (scene, scene_bind),
             shrink: (shrink, shrink_bind),
@@ -115,17 +123,16 @@ impl Renderer {
         }
     }
 
-    fn resize(&mut self, size: [u32; 2], cell: f32) {
-        if self.sized.as_ref().is_some_and(|sized| sized.size == size) {
-            return;
-        }
-        let text = std::array::from_fn(|i| {
-            // 像素风歌词直接画在低分辨率的图上，一个点放大成一个大像素
-            let size = if i == layers::PIXEL_WORDS { layers::coarse(size, cell) } else { size };
-            view(&texture(&self.device, "text", size, layers::FORMAT, TextureUsages::RENDER_ATTACHMENT))
-        });
+    fn make_target(&self, index: usize, size: [u32; 2], cell: f32) -> TextureView {
+        // 像素风歌词直接画在低分辨率的图上，一个点放大成一个大像素
+        let tex_size = if index == layers::PIXEL_WORDS { layers::coarse(size, cell) } else { size };
+        view(&texture(&self.device, "text", tex_size, layers::FORMAT, TextureUsages::RENDER_ATTACHMENT))
+    }
+
+    fn composite_bind(&self, text: &[Option<TextureView>; layers::COUNT]) -> BindGroup {
         let (wave, digits, haze) = (view(&self.wave), view(&self.digits), view(&self.haze));
-        let bind = bind(&self.device, &self.composite, &[
+        let slot = |i: usize| BindingResource::TextureView(text[i].as_ref().unwrap_or(&self.empty));
+        bind(&self.device, &self.composite, &[
             (0, self.params.as_entire_binding()),
             (1, self.frame.as_entire_binding()),
             (2, BindingResource::Sampler(&self.sampler)),
@@ -133,16 +140,35 @@ impl Renderer {
             (4, BindingResource::TextureView(&self.backdrop)),
             (5, BindingResource::TextureView(&wave)),
             (6, BindingResource::TextureView(&digits)),
-            (7, BindingResource::TextureView(&text[0])),
-            (8, BindingResource::TextureView(&text[1])),
-            (9, BindingResource::TextureView(&text[2])),
-            (10, BindingResource::TextureView(&text[3])),
-            (11, BindingResource::TextureView(&text[4])),
+            (7, slot(0)),
+            (8, slot(1)),
+            (9, slot(2)),
+            (10, slot(3)),
+            (11, slot(4)),
             (12, BindingResource::TextureView(&haze)),
-            (13, BindingResource::TextureView(&text[5])),
-            (14, BindingResource::TextureView(&text[6])),
-        ]);
-        self.sized = Some(Sized { size, text, bind });
+            (13, slot(5)),
+            (14, slot(6)),
+        ])
+    }
+
+    fn ensure_targets(&mut self, size: [u32; 2], cell: f32, need: [bool; layers::COUNT]) {
+        if self.sized.as_ref().is_none_or(|sized| sized.size != size) {
+            let text = std::array::from_fn(|i| need[i].then(|| self.make_target(i, size, cell)));
+            let bind = self.composite_bind(&text);
+            self.sized = Some(Sized { size, text, bind });
+            return;
+        }
+        let missing = self.sized.as_ref().is_some_and(|s| (0..layers::COUNT).any(|i| need[i] && s.text[i].is_none()));
+        if missing {
+            let mut text = self.sized.take().expect("上面刚判断存在").text;
+            for (i, slot) in text.iter_mut().enumerate() {
+                if need[i] && slot.is_none() {
+                    *slot = Some(self.make_target(i, size, cell));
+                }
+            }
+            let bind = self.composite_bind(&text);
+            self.sized = Some(Sized { size, text, bind });
+        }
     }
 
     /// 画一帧到 `output`（窗口，或截图用的纹理）
@@ -154,7 +180,8 @@ impl Renderer {
         inputs: Inputs,
         output: &TextureView,
     ) -> Outcome {
-        self.resize(g.window.map(|n| n as u32), g.wave_scale);
+        let need = layers::needed(scene);
+        self.ensure_targets(g.window.map(|n| n as u32), g.wave_scale, need);
         let sized = self.sized.as_ref().expect("上一行刚创建");
 
         self.queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&scene.params));

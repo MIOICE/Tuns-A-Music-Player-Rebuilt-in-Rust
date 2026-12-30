@@ -62,6 +62,8 @@ pub enum Action {
     ToggleMute,
     /// 关闭按钮是否隐藏到托盘
     CloseToTray(bool),
+    /// 选择本地音乐文件夹
+    PickMusicFolder,
     /// 进入演示模式 / 切回网易云登录
     Demo,
     ConnectNetease,
@@ -166,7 +168,6 @@ pub fn fonts() -> egui::FontDefinitions {
     let chinese = add("chinese", "msyh.ttc", 0);
     let bold = add("bold", "msyhbd.ttc", 0);
     let korean = add("korean", "malgun.ttf", 0);
-    let korean_bold = add("korean bold", "malgunbd.ttf", 0);
 
     let fallback = fonts.families[&FontFamily::Proportional].clone();
     let family = |names: &[(&str, bool)]| {
@@ -177,7 +178,6 @@ pub fn fonts() -> egui::FontDefinitions {
     let heavy = family(&[
         ("latin bold", latin_bold),
         ("bold", bold),
-        ("korean bold", korean_bold),
         ("latin", latin),
         ("chinese", chinese),
         ("korean", korean),
@@ -227,7 +227,7 @@ struct Textures(Arc<Mutex<HashMap<String, TextureHandle>>>);
 fn texture(painter: &Painter, name: String, sharp: bool, image: &ColorImage) -> egui::TextureId {
     let textures = painter.ctx().data_mut(|data| data.get_temp_mut_or_default::<Textures>(Id::NULL).clone());
     let mut textures = textures.0.lock().unwrap();
-    if textures.len() > 300 && !textures.contains_key(&name) {
+    if textures.len() > 120 && !textures.contains_key(&name) {
         textures.clear();
     }
     let options = if sharp { TextureOptions::NEAREST } else { TextureOptions::LINEAR };
@@ -532,18 +532,18 @@ fn search(ui: &mut Ui, scene: &Scene) -> Option<Action> {
     (query != view.browse.query).then_some(Action::Search(query))
 }
 
-/// 侧栏底部的来源状态（已登录网易云时点击弹出音质/刷新/退出菜单）
+/// 侧栏底部的来源状态（点击弹出音质 / 本地音乐文件夹 / 扫码登录 / 刷新 / 退出菜单）
 fn connection(ui: &Ui, scene: &Scene, bottom: f32) -> Option<Action> {
     let mut result = None;
     let theme = scene.theme;
     let area = Rect::from_min_size(pos2(12.0, bottom - 74.0), vec2(180.0, 32.0));
     let (words, direct_action, strength, has_menu) = match &scene.world.link {
         Link::Demo => ("演示数据 · 登网易云".to_string(), Some(Action::ConnectNetease), 0.35, false),
-        Link::Connecting => ("网易云 · 连接中…".to_string(), None, 0.55, false),
-        Link::QrReady(_) => ("网易云 · 等待扫码".to_string(), None, 0.65, false),
-        Link::QrScanned(_) => ("网易云 · 待确认".to_string(), None, 0.85, false),
+        Link::Connecting => ("网易云 · 连接中…".to_string(), None, 0.55, true),
+        Link::QrReady(_) => ("网易云 · 扫码登录".to_string(), None, 0.65, true),
+        Link::QrScanned(_) => ("网易云 · 待确认".to_string(), None, 0.85, true),
         Link::Ready { nickname } => (format!("网易云 · {nickname}"), None, 1.0, true),
-        Link::Error(_) => ("网易云 · 点击重试".to_string(), Some(Action::RetryQr), 0.35, false),
+        Link::Error(_) => ("网易云 · 连接失败".to_string(), None, 0.35, true),
     };
     let response = hit(ui, "connection", area);
     if response.hovered() && (direct_action.is_some() || has_menu) {
@@ -557,31 +557,90 @@ fn connection(ui: &Ui, scene: &Scene, bottom: f32) -> Option<Action> {
             .align(egui::RectAlign::TOP_START)
             .gap(6.0)
             .show(|ui| {
-                ui.set_min_width(168.0);
-                let next_q = scene.world.quality.following();
-                if ui.button(format!("音质：{}（切换）", scene.world.quality.name())).clicked() {
-                    result = Some(Action::Quality(next_q));
-                    ui.close();
-                }
-                if ui.button(format!("双语歌词：{}", if scene.world.book.translation { "开" } else { "关" })).clicked() {
-                    result = Some(Action::Translation(!scene.world.book.translation));
-                    ui.close();
-                }
-                if ui.button(format!("关闭时隐藏到托盘：{}", if scene.world.close_to_tray { "开" } else { "关" })).clicked() {
-                    result = Some(Action::CloseToTray(!scene.world.close_to_tray));
-                    ui.close();
-                }
-                if ui.button("刷新歌单 (F5)").clicked() {
-                    result = Some(Action::Refresh);
-                    ui.close();
-                }
-                if ui.button("切换到演示模式").clicked() {
-                    result = Some(Action::Demo);
-                    ui.close();
-                }
-                if ui.button("退出网易云登录").clicked() {
-                    result = Some(Action::Logout);
-                    ui.close();
+                ui.set_min_width(184.0);
+                match &scene.world.link {
+                    Link::Ready { .. } => {
+                        let next_q = scene.world.quality.following();
+                        if ui.button(format!("音质：{}（切换）", scene.world.quality.name())).clicked() {
+                            result = Some(Action::Quality(next_q));
+                            ui.close();
+                        }
+                        if ui.button(format!("双语歌词：{}", if scene.world.book.translation { "开" } else { "关" })).clicked() {
+                            result = Some(Action::Translation(!scene.world.book.translation));
+                            ui.close();
+                        }
+                        if ui.button(format!("关闭时隐藏到托盘：{}", if scene.world.close_to_tray { "开" } else { "关" })).clicked() {
+                            result = Some(Action::CloseToTray(!scene.world.close_to_tray));
+                            ui.close();
+                        }
+                        if ui.button(format!("本地音乐：{}…", scene.world.music_dir_label())).clicked() {
+                            result = Some(Action::PickMusicFolder);
+                            ui.close();
+                        }
+                        if ui.button("刷新歌单 (F5)").clicked() {
+                            result = Some(Action::Refresh);
+                            ui.close();
+                        }
+                        if ui.button("切换到演示模式").clicked() {
+                            result = Some(Action::Demo);
+                            ui.close();
+                        }
+                        if ui.button("退出网易云登录").clicked() {
+                            result = Some(Action::Logout);
+                            ui.close();
+                        }
+                    }
+                    Link::QrReady(qr) => {
+                        ui.vertical_centered(|ui| {
+                            ui.label("手机网易云扫一扫登录");
+                            let (rect, _) = ui.allocate_exact_size(vec2(168.0, 168.0), Sense::hover());
+                            draw_qr(ui.painter(), rect.center(), 160.0, qr, scene.style(), theme);
+                        });
+                        if ui.button("刷新二维码").clicked() {
+                            result = Some(Action::RetryQr);
+                        }
+                        if ui.button(format!("本地音乐：{}…", scene.world.music_dir_label())).clicked() {
+                            result = Some(Action::PickMusicFolder);
+                            ui.close();
+                        }
+                        if ui.button("重新扫描本地音乐 (F5)").clicked() {
+                            result = Some(Action::Refresh);
+                            ui.close();
+                        }
+                        if ui.button("切换到演示模式").clicked() {
+                            result = Some(Action::Demo);
+                            ui.close();
+                        }
+                    }
+                    Link::QrScanned(nick) => {
+                        ui.label(if nick.is_empty() { "已扫码，请在手机上确认".into() } else { format!("{nick} · 请在手机确认") });
+                        if ui.button("重新获取二维码").clicked() {
+                            result = Some(Action::RetryQr);
+                            ui.close();
+                        }
+                        if ui.button(format!("本地音乐：{}…", scene.world.music_dir_label())).clicked() {
+                            result = Some(Action::PickMusicFolder);
+                            ui.close();
+                        }
+                    }
+                    Link::Connecting | Link::Error(_) => {
+                        if let Link::Error(err) = &scene.world.link {
+                            ui.label(err);
+                        }
+                        if ui.button("重试连接网易云").clicked() {
+                            result = Some(Action::RetryQr);
+                            ui.close();
+                        }
+                        if ui.button(format!("本地音乐：{}…", scene.world.music_dir_label())).clicked() {
+                            result = Some(Action::PickMusicFolder);
+                            ui.close();
+                        }
+                        if ui.button("切换到演示模式").clicked() {
+                            result = Some(Action::Demo);
+                            ui.close();
+                        }
+                    }
+                    Link::Demo => {}
                 }
             });
     } else if response.clicked() {
@@ -667,7 +726,7 @@ fn welcome(ui: &Ui, scene: &Scene, area: Rect) -> Option<Action> {
     painter.galley(pos2(top.x, top.y + 22.0), galley, theme.ink);
 
     if let Some(matrix) = qr {
-        let side = (area.height() - (below - area.top()) - 92.0).clamp(132.0, 196.0);
+        let side = (area.height() - (below - area.top()) - 122.0).clamp(132.0, 196.0);
         let center = pos2(top.x, below + 14.0 + side * 0.5);
         draw_qr(painter, center, side, matrix, scene.style(), theme);
         below = center.y + side * 0.5 + 10.0;
@@ -686,6 +745,17 @@ fn welcome(ui: &Ui, scene: &Scene, area: Rect) -> Option<Action> {
             action = Some(goal);
         }
         x += 144.0;
+    }
+    if !matches!(scene.world.link, Link::Demo) {
+        let pick = Rect::from_center_size(pos2(top.x, below + 72.0), vec2(196.0, 28.0));
+        let response = hit(ui, "welcome_pick_local", pick);
+        if response.hovered() {
+            painter.rect_filled(pick, 14.0 * scene.style(), soft(theme.ink, 0.08));
+        }
+        text(painter, pick.center(), Align2::CENTER_CENTER, "或打开本地音乐文件夹…", regular(12.5), soft(theme.ink, 0.72));
+        if response.clicked() {
+            action = Some(Action::PickMusicFolder);
+        }
     }
     action
 }

@@ -272,7 +272,7 @@ mod tests {
     #[test]
     fn everything_comes_to_rest() {
         let mut world = World::demo();
-        world.player.toggle();
+        world.player.toggle(&world.library);
         let mut view = View::new();
         (0..400).for_each(|_| view.tick(&world, 0.016));
         assert!(!view.busy());

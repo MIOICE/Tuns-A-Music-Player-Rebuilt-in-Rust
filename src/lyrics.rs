@@ -99,6 +99,7 @@ struct Key {
     artist: String,
     album: String,
     seconds: u32,
+    local_path: Option<PathBuf>,
 }
 
 impl Book {
@@ -128,7 +129,14 @@ impl Book {
             (self.lyrics, self.song) = (Lyrics::Off, None);
             return;
         }
-        let key = song.map(|s| Key { db: s.db, title: s.title.clone(), artist: s.artist.clone(), album: s.album.clone(), seconds: s.seconds });
+        let key = song.map(|s| Key {
+            db: s.db,
+            title: s.title.clone(),
+            artist: s.artist.clone(),
+            album: s.album.clone(),
+            seconds: s.seconds,
+            local_path: s.local_path.clone(),
+        });
         if key != self.song {
             self.song = key.clone();
             self.lyrics = match (&self.remote, key) {
@@ -158,6 +166,16 @@ fn made_up(seconds: u32) -> Lyrics {
 }
 
 fn find(session: &Session, key: &Key) -> Lyrics {
+    // 0. 本地曲目优先读同目录同名 .lrc 歌词
+    if let Some(path) = &key.local_path
+        && let Some(lrc) = crate::local::read_sidecar_lrc(path)
+    {
+        let parsed = parse_ncm(&lrc, None);
+        if !matches!(parsed, Lyrics::Missing) {
+            return parsed;
+        }
+    }
+
     // 1. 优先读网易云双语歌词缓存或直接查网易云
     if key.db > 0 {
         let ncm_cache = ncm_cache_path(key.db);
@@ -390,7 +408,7 @@ mod tests {
     #[test]
     #[ignore]
     fn asks_the_real_server() {
-        let key = |title: &str, artist: &str| Key { db: 0, title: title.into(), artist: artist.into(), album: String::new(), seconds: 0 };
+        let key = |title: &str, artist: &str| Key { db: 0, title: title.into(), artist: artist.into(), album: String::new(), seconds: 0, local_path: None };
         let found = get("search", &[("track_name", "Twinkle Twinkle Little Star"), ("artist_name", "")]).unwrap().unwrap();
         let seconds = found[0]["duration"].as_f64().unwrap() as u32;
         let artist = found[0]["artistName"].as_str().unwrap().to_string();

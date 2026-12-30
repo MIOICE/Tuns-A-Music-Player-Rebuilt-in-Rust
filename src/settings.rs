@@ -60,8 +60,13 @@ pub struct Settings {
     pub muted: bool,
     /// 点关闭按钮时是否隐藏到系统托盘继续放歌
     pub close_to_tray: bool,
-    /// 上次选的歌单
+    /// 上次选的歌单与歌曲编号（启动时停在暂停态恢复）
     pub playlist: Option<String>,
+    pub last_song: Option<i64>,
+    /// 自定义本地音乐目录（None 时自动探测同目录或 E:\tuns\music）
+    pub music_dir: Option<String>,
+    /// 本地音乐的红心收藏路径
+    pub local_likes: Vec<String>,
 }
 
 impl Default for Settings {
@@ -76,6 +81,9 @@ impl Default for Settings {
             muted: false,
             close_to_tray: false,
             playlist: None,
+            last_song: None,
+            music_dir: None,
+            local_likes: Vec::new(),
         }
     }
 }
@@ -114,6 +122,10 @@ impl Settings {
         let mode = value["mode"].as_u64().and_then(|at| Mode::ALL.get(at as usize)).copied().unwrap_or_default();
         let quality = value["quality"].as_u64().and_then(|at| Quality::ALL.get(at as usize)).copied().unwrap_or_default();
         let volume = value["volume"].as_f64().map(|v| (v as f32).clamp(0.0, 1.0)).unwrap_or(1.0);
+        let local_likes = value["local_likes"]
+            .as_array()
+            .map(|arr| arr.iter().filter_map(Value::as_str).map(Into::into).collect())
+            .unwrap_or_default();
         Self {
             frosted: on("frosted", false),
             lyrics: on("lyrics", false),
@@ -124,6 +136,9 @@ impl Settings {
             muted: on("muted", false),
             close_to_tray: on("close_to_tray", false),
             playlist: value["playlist"].as_str().map(Into::into),
+            last_song: value["last_song"].as_i64(),
+            music_dir: value["music_dir"].as_str().map(Into::into),
+            local_likes,
         }
     }
 
@@ -138,6 +153,9 @@ impl Settings {
             "muted": self.muted,
             "close_to_tray": self.close_to_tray,
             "playlist": self.playlist,
+            "last_song": self.last_song,
+            "music_dir": self.music_dir,
+            "local_likes": self.local_likes,
         })
         .to_string()
     }
@@ -166,6 +184,9 @@ mod tests {
             muted: true,
             close_to_tray: true,
             playlist: Some("ABC".into()),
+            last_song: Some(347230),
+            music_dir: Some(r"E:\tuns\music".into()),
+            local_likes: vec![r"e:\tuns\music\a.flac".into()],
         };
         assert_eq!(Settings::parse(&settings.text()), settings);
         assert_eq!(Settings::parse("{坏了"), Settings::default());

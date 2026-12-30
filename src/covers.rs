@@ -38,9 +38,14 @@ pub struct Cover {
     pub haze: Vec<[f32; 3]>,
 }
 
+enum CoverSource {
+    Url(String),
+    Local(PathBuf),
+}
+
 struct Wish {
     key: String,
-    url: String,
+    source: CoverSource,
     big: bool,
 }
 
@@ -115,14 +120,18 @@ impl Covers {
         let mut big = self.big.borrow_mut();
         big.retain(|(k, _)| *k != key);
         big.push((key, image));
-        if big.len() > 6 {
+        if big.len() > 3 {
             big.remove(0);
         }
     }
 
-    fn wish(&self, key: &str, url: Option<&str>, big: bool) {
-        if let (Some((wishes, _)), Some(url)) = (&self.remote, url.filter(|u| !u.is_empty())) {
-            wishes.0.lock().unwrap().push(Wish { key: key.into(), url: url.into(), big });
+    fn wish(&self, key: &str, url: Option<&str>, local: Option<&Path>, big: bool) {
+        let source = url
+            .filter(|u| !u.is_empty())
+            .map(|u| CoverSource::Url(u.into()))
+            .or_else(|| local.map(|p| CoverSource::Local(p.to_path_buf())));
+        if let (Some((wishes, _)), Some(source)) = (&self.remote, source) {
+            wishes.0.lock().unwrap().push(Wish { key: key.into(), source, big });
             wishes.1.notify_one();
             return;
         }
@@ -142,7 +151,7 @@ impl Covers {
             return known.clone();
         }
         self.ready.borrow_mut().insert(key.clone(), None);
-        self.wish(&key, item.cover_url.as_deref(), false);
+        self.wish(&key, item.cover_url.as_deref(), item.local_path.as_deref(), false);
         self.ready.borrow().get(&key).cloned().flatten()
     }
 
@@ -155,7 +164,7 @@ impl Covers {
             return known;
         }
         self.keep_big(key.clone(), None);
-        self.wish(&key, item.cover_url.as_deref(), true);
+        self.wish(&key, item.cover_url.as_deref(), item.local_path.as_deref(), true);
         find().flatten()
     }
 
@@ -198,14 +207,19 @@ fn cache_folder() -> PathBuf {
     dirs::cache_dir().unwrap_or_else(std::env::temp_dir).join("tuns").join("cache").join("covers")
 }
 
-/// 在后台线程里运行：先看本机缓存，没有再下载网易云专辑封面
+/// 在后台线程里运行：先看本机缓存，没有再下载网易云封面或读取本地内嵌/目录封面
 fn fetch(agent: &ureq::Agent, folder: &Path, wish: &Wish) -> Option<(Cover, Option<ColorImage>)> {
     let path = folder.join(format!("{:016x}.img", hash(&wish.key)));
     if !path.exists() {
-        let sep = if wish.url.contains('?') { '&' } else { '?' };
-        let url = format!("{}{sep}param=640y640", wish.url);
-        let mut response = agent.get(&url).header("User-Agent", "tuns/0.1").call().ok()?;
-        let bytes = response.body_mut().with_config().limit(10 * 1024 * 1024).read_to_vec().ok()?;
+        let bytes = match &wish.source {
+            CoverSource::Url(raw) => {
+                let sep = if raw.contains('?') { '&' } else { '?' };
+                let url = format!("{raw}{sep}param=640y640");
+                let mut response = agent.get(&url).header("User-Agent", "tuns/0.1").call().ok()?;
+                response.body_mut().with_config().limit(10 * 1024 * 1024).read_to_vec().ok()?
+            }
+            CoverSource::Local(audio_path) => crate::local::read_cover_bytes(audio_path)?,
+        };
         if bytes.is_empty() {
             return None;
         }

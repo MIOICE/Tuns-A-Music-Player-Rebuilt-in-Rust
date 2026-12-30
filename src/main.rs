@@ -17,6 +17,7 @@ mod geometry;
 mod graph;
 mod layers;
 mod library;
+mod local;
 mod lyrics;
 mod mood;
 mod motion;
@@ -67,11 +68,7 @@ fn main() {
     settings::log_crashes();
     let demo = std::env::args().any(|arg| arg == "--demo");
     let settings = if demo { Settings::default() } else { Settings::load() };
-    let mut world = if demo {
-        World::demo()
-    } else {
-        World::netease(settings.quality, settings.volume, settings.muted, settings.close_to_tray)
-    };
+    let mut world = if demo { World::demo() } else { World::netease(&settings) };
     world.book.enabled = settings.lyrics;
     world.book.translation = settings.translation;
     world.player.mode = settings.mode;
@@ -101,6 +98,8 @@ struct App {
     view: View,
     settings: Settings,
     demo: bool,
+    /// 上次已落盘的播放记录 (歌单 ID, 歌曲编号)，变动时自动写入 settings.json
+    saved_track: (Option<String>, Option<i64>),
     /// 正在搜索框里打字，快捷键暂停
     typing: bool,
     ctrl: bool,
@@ -121,6 +120,7 @@ impl App {
         let now = Instant::now();
         let mut view = View::new();
         view.start_frosted(settings.frosted);
+        let saved_track = (settings.playlist.clone(), settings.last_song);
         Self {
             screen: None,
             proxy,
@@ -128,6 +128,7 @@ impl App {
             view,
             settings,
             demo,
+            saved_track,
             typing: false,
             ctrl: false,
             closing: false,
@@ -216,12 +217,58 @@ impl App {
         }
     }
 
+    /// 把世界里新产生的本地设置/恢复跳转/当前曲目同步到界面和 settings.json
+    fn sync_world_state(&mut self) {
+        if let Some(pl) = self.world.pending_open_playlist.take()
+            && pl < self.world.library.playlists.len()
+        {
+            self.view.browse.open(&self.world.library, pl);
+            self.world.ensure_playlist_loaded(pl);
+        }
+        if self.world.settings_dirty {
+            self.world.settings_dirty = false;
+            let music_dir = self.world.music_dir.as_ref().map(|p| p.to_string_lossy().into_owned());
+            let mut local_likes: Vec<String> = self.world.local_likes.iter().cloned().collect();
+            local_likes.sort();
+            self.remember(|s| {
+                s.music_dir = music_dir;
+                s.local_likes = local_likes;
+            });
+        }
+        if !self.demo
+            && let Some(song) = self.world.player.song(&self.world.library)
+        {
+            let pl_id = self
+                .world
+                .player
+                .playlist
+                .and_then(|i| self.world.library.playlists.get(i))
+                .map(|p| p.id.clone());
+            let now_track = (pl_id.clone(), Some(song.db));
+            if now_track != self.saved_track {
+                self.saved_track = now_track;
+                let db = song.db;
+                self.remember(|s| {
+                    if pl_id.is_some() {
+                        s.playlist = pl_id;
+                    }
+                    s.last_song = Some(db);
+                });
+            }
+        }
+    }
+
     fn act(&mut self, action: Action) {
         perform(&mut self.world, &mut self.view, &action);
         match action {
             Action::Play(playlist, _) => {
                 let id = self.world.library.playlists.get(playlist).map(|list| list.id.clone());
-                self.remember(|settings| settings.playlist = id);
+                let db = self.world.player.song(&self.world.library).map(|s| s.db);
+                self.saved_track = (id.clone(), db);
+                self.remember(|settings| {
+                    settings.playlist = id;
+                    settings.last_song = db;
+                });
             }
             Action::Mode(mode) => self.remember(|settings| settings.mode = mode),
             Action::Frosted(frosted) => self.remember(|settings| settings.frosted = frosted),
@@ -248,6 +295,7 @@ impl App {
                 self.remember(|s| s.close_to_tray = on);
                 self.world.notify(if on { "点关闭按钮时将隐藏到右下角托盘" } else { "点关闭按钮时将直接退出" }, 2.6);
             }
+            Action::PickMusicFolder => self.world.pick_music_folder(),
             Action::Quality(quality) => {
                 self.world.set_quality(quality);
                 self.remember(|settings| settings.quality = quality);
@@ -265,15 +313,11 @@ impl App {
                 let frosted = self.view.frosted();
                 let maximized = self.view.maximized;
                 self.settings = Settings::load();
-                let mut world = World::netease(
-                    self.settings.quality,
-                    self.settings.volume,
-                    self.settings.muted,
-                    self.settings.close_to_tray,
-                );
+                let mut world = World::netease(&self.settings);
                 world.book.enabled = self.settings.lyrics;
                 world.book.translation = self.settings.translation;
                 world.player.mode = self.settings.mode;
+                self.saved_track = (self.settings.playlist.clone(), self.settings.last_song);
                 self.world = world;
                 self.view = View::new();
                 self.view.start_frosted(frosted);
@@ -299,6 +343,7 @@ impl App {
             Action::Close => self.request_close(),
             _ => {}
         }
+        self.sync_world_state();
     }
 
     fn toggle_maximize(&mut self) {
@@ -623,6 +668,7 @@ impl ApplicationHandler<SystemEvent> for App {
         if now >= self.next_frame {
             // 播放队列和网易云/音频事件在这里推进，窗口隐藏在托盘时也照常接歌
             self.world.tick((now - self.last_tick).as_secs_f32(), self.view.dragging);
+            self.sync_world_state();
             self.last_tick = now;
             self.awake = false;
             if let Some(screen) = &mut self.screen {
@@ -667,7 +713,7 @@ fn perform(world: &mut World, view: &mut View, action: &Action) {
             world.cloud_search(query.clone());
             view.browse.cloud(&world.library, query.clone());
         }
-        Action::Toggle => world.player.toggle(),
+        Action::Toggle => world.player.toggle(&world.library),
         Action::Next => world.player.next(&world.library),
         Action::Previous => world.player.previous(&world.library),
         Action::Expand(expanded) => view.set_expanded(*expanded),
@@ -684,6 +730,7 @@ fn perform(world: &mut World, view: &mut View, action: &Action) {
         | Action::Volume(_)
         | Action::ToggleMute
         | Action::CloseToTray(_)
+        | Action::PickMusicFolder
         | Action::Demo
         | Action::ConnectNetease
         | Action::RetryQr

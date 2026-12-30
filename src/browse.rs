@@ -77,6 +77,15 @@ impl Browse {
     pub fn refresh(&mut self, library: &Library) {
         if self.seen != library.version {
             self.seen = library.version;
+            if !library.playlists.is_empty() && self.home >= library.playlists.len() {
+                self.home = 0;
+            }
+            if let Source::Playlist(at) = self.current.source
+                && !library.playlists.is_empty()
+                && at >= library.playlists.len()
+            {
+                self.current.source = Source::Playlist(0);
+            }
             self.current = Listing::new(library, self.current.source.clone());
             self.previous = Listing::new(library, self.previous.source.clone());
             self.stamp += 1;

@@ -13,6 +13,8 @@ pub const FORMAT: TextureFormat = TextureFormat::Rgba8Unorm;
 pub struct Layer {
     pub ctx: egui::Context,
     renderer: egui_wgpu::Renderer,
+    /// 字体延迟到该层首次真正绘制时再安装，避免启动时重复解析多份中文字体表
+    fonts_ready: bool,
     /// 上次画的是什么。没变就不用重画，这是省电的关键
     drawn: Option<Content>,
     cursor: CursorIcon,
@@ -39,12 +41,23 @@ pub struct Layers {
     pub library: Layer,
     pub playing: Layer,
     pub bar: Layer,
-    /// 切换歌单时，只属于旧歌单、只属于新歌单的内容
-    leaving: Layer,
-    entering: Layer,
-    /// 两种风格的歌词
-    pixel_words: Layer,
-    frosted_words: Layer,
+    fonts: egui::FontDefinitions,
+    /// 切换歌单与歌词层按需创建，平时不占内存与字体贴图
+    leaving: Option<Layer>,
+    entering: Option<Layer>,
+    pixel_words: Option<Layer>,
+    frosted_words: Option<Layer>,
+}
+
+/// 当前这一帧真正需要绘制到纹理的层（其余层延迟分配显存）
+pub fn needed(view: &View) -> [bool; COUNT] {
+    let k = view.expand.value;
+    let style = view.style.value;
+    let library = k < 0.75;
+    let playing = k > 0.25;
+    let switching = library && view.browse.switching();
+    let words = playing && view.words.value > 0.0;
+    [library, playing, true, switching, switching, words && style < 1.0, words && style > 0.0]
 }
 
 /// 画完一帧后要告诉外面的事
@@ -68,17 +81,24 @@ pub struct Inputs {
 }
 
 impl Layer {
-    pub fn new(device: &Device, fonts: &egui::FontDefinitions) -> Self {
+    pub fn new(device: &Device) -> Self {
         let ctx = egui::Context::default();
-        ctx.set_fonts(fonts.clone());
         let options = RendererOptions { dithering: false, ..Default::default() };
-        Self { ctx, renderer: egui_wgpu::Renderer::new(device, FORMAT, options), drawn: None, cursor: CursorIcon::Default, platform: None }
+        Self {
+            ctx,
+            renderer: egui_wgpu::Renderer::new(device, FORMAT, options),
+            fonts_ready: false,
+            drawn: None,
+            cursor: CursorIcon::Default,
+            platform: None,
+        }
     }
 
     /// 内容或鼠标有变化时才运行 `show` 并重画
     fn update(
         &mut self,
         (device, queue): (&Device, &Queue),
+        fonts: &egui::FontDefinitions,
         target: &TextureView,
         input: RawInput,
         content: Content,
@@ -87,6 +107,10 @@ impl Layer {
         let same = self.drawn.as_ref() == Some(&content);
         if same && input.events.is_empty() && !self.ctx.has_requested_repaint() {
             return;
+        }
+        if !self.fonts_ready {
+            self.ctx.set_fonts(fonts.clone());
+            self.fonts_ready = true;
         }
         if self.drawn.as_ref().is_none_or(|drawn| drawn.theme != content.theme || drawn.style != content.style) {
             ui::dress(&self.ctx, content.theme, content.style);
@@ -135,8 +159,16 @@ impl Layer {
 impl Layers {
     pub fn new(device: &Device) -> Self {
         let fonts = ui::fonts();
-        let layer = || Layer::new(device, &fonts);
-        Self { library: layer(), playing: layer(), bar: layer(), leaving: layer(), entering: layer(), pixel_words: layer(), frosted_words: layer() }
+        Self {
+            library: Layer::new(device),
+            playing: Layer::new(device),
+            bar: Layer::new(device),
+            fonts,
+            leaving: None,
+            entering: None,
+            pixel_words: None,
+            frosted_words: None,
+        }
     }
 
     /// egui 自己有动画没播完，比如列表的惯性滚动。只看当前这一页，看不见的不算
@@ -149,7 +181,7 @@ impl Layers {
     pub fn draw(
         &mut self,
         gpu: (&Device, &Queue),
-        targets: &[TextureView; COUNT],
+        targets: &[Option<TextureView>; COUNT],
         world: &World,
         view: &View,
         g: &Geometry,
@@ -202,7 +234,7 @@ impl Layers {
                 world.book.translation as u8 as f32,
                 world.close_to_tray as u8 as f32,
             ];
-            self.library.update(gpu, &targets[0], inputs.library, content(browse.stamp as usize, motion), |ui| {
+            self.library.update(gpu, &self.fonts, targets[0].as_ref().expect("library target"), inputs.library, content(browse.stamp as usize, motion), |ui| {
                 let page = ui::library(ui, &scene);
                 action = page.action.or(action.take());
                 scroll = Some(page.scroll);
@@ -211,13 +243,15 @@ impl Layers {
             typing = ui::typing(&self.library.ctx);
 
             if browse.switching() {
+                let leaving = self.leaving.get_or_insert_with(|| Layer::new(gpu.0));
+                let entering = self.entering.get_or_insert_with(|| Layer::new(gpu.0));
                 let sides = [
-                    (&mut self.leaving, &targets[3], &browse.previous),
-                    (&mut self.entering, &targets[4], &browse.current),
+                    (leaving, targets[3].as_ref().expect("leaving target"), &browse.previous),
+                    (entering, targets[4].as_ref().expect("entering target"), &browse.current),
                 ];
                 for (layer, target, listing) in sides {
                     let motion = vec![beat, browse.scroll(listing), style];
-                    layer.update(gpu, target, blank_input(g), content(browse.stamp as usize, motion), |ui| ui::ghost(ui, &scene, listing));
+                    layer.update(gpu, &self.fonts, target, blank_input(g), content(browse.stamp as usize, motion), |ui| ui::ghost(ui, &scene, listing));
                 }
             }
         }
@@ -230,7 +264,7 @@ impl Layers {
             let away = view.graph.away as u8 as f32;
             let motion = vec![view.graph.focus.value, stir, away, player.stamp as f32, player.index as f32, style, second];
             let page = content(player.playlist.unwrap_or(usize::MAX), motion);
-            self.playing.update(gpu, &targets[1], inputs.playing, page, |ui| {
+            self.playing.update(gpu, &self.fonts, targets[1].as_ref().expect("playing target"), inputs.playing, page, |ui| {
                 action = ui::now_playing(ui, &scene).or(action.take());
             });
             cursors[1] = self.playing.cursor;
@@ -249,11 +283,13 @@ impl Layers {
                     root.native_pixels_per_point = Some(g.dpi / g.wave_scale);
                     let mut words = content(0, lyrics.to_vec());
                     words.size = coarse(size, g.wave_scale);
-                    self.pixel_words.update(gpu, &targets[PIXEL_WORDS], input, words, |ui| ui::pixel_words(ui, &scene));
+                    let layer = self.pixel_words.get_or_insert_with(|| Layer::new(gpu.0));
+                    layer.update(gpu, &self.fonts, targets[PIXEL_WORDS].as_ref().expect("pixel words target"), input, words, |ui| ui::pixel_words(ui, &scene));
                 }
                 if style > 0.0 {
                     let words = content(0, lyrics.to_vec());
-                    self.frosted_words.update(gpu, &targets[6], blank_input(g), words, |ui| ui::frosted_words(ui, &scene));
+                    let layer = self.frosted_words.get_or_insert_with(|| Layer::new(gpu.0));
+                    layer.update(gpu, &self.fonts, targets[6].as_ref().expect("frosted words target"), blank_input(g), words, |ui| ui::frosted_words(ui, &scene));
                 }
             }
         }
@@ -276,7 +312,7 @@ impl Layers {
             motion.extend([beat, progress, view.grip, view.hover.unwrap_or(-1.0), view.label_shown(player) as u8 as f32]);
         }
         let scene = scene(k);
-        self.bar.update(gpu, &targets[2], inputs.bar, content(0, motion), |ui| {
+        self.bar.update(gpu, &self.fonts, targets[2].as_ref().expect("bar target"), inputs.bar, content(0, motion), |ui| {
             action = ui::bar(ui, &scene).or(action.take());
         });
         cursors[2] = self.bar.cursor;

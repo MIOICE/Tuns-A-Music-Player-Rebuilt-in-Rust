@@ -4,6 +4,7 @@
 //! 并根据引擎汇报的真实进度和播完事件校准与切歌。
 
 use crate::library::{Library, Song};
+use std::path::PathBuf;
 
 pub const BARS: usize = 56;
 
@@ -37,7 +38,7 @@ impl Mode {
 /// 发给内置音频引擎的指令
 #[derive(Debug, Clone, PartialEq)]
 pub enum AudioOrder {
-    Play(i64),
+    Play { db: i64, local: Option<PathBuf> },
     Pause,
     Resume,
     Seek(f32),
@@ -79,6 +80,8 @@ pub struct Player {
     pub buffering: bool,
     /// 当前播放的是否是 VIP 30 秒试听片段
     pub trial: bool,
+    /// 启动恢复的停泊态：界面显示上次的歌但还没真正加载发声，点播放时才发 Play
+    parked: bool,
     /// 待转发给音频引擎的操作
     pub orders: Vec<AudioOrder>,
     /// 队列现在是不是打乱的
@@ -105,6 +108,7 @@ impl Default for Player {
             audio: false,
             buffering: false,
             trial: false,
+            parked: false,
             orders: Vec::new(),
             mixed: false,
             next_id: 0,
@@ -229,15 +233,29 @@ impl Player {
     /// 从头播放 `index` 指着的歌
     fn start(&mut self, library: &Library) {
         self.playing = true;
+        self.parked = false;
         self.mix();
         self.load(library);
         if let Some(song) = self.song(library) {
             let db = song.db;
+            let local = song.local_path.clone();
             if self.audio {
                 self.buffering = true;
             }
-            self.emit(AudioOrder::Play(db));
+            self.emit(AudioOrder::Play { db, local });
         }
+    }
+
+    /// 重启恢复上次听的歌单与歌曲：停在暂停态不自动出声，点播放才加载
+    pub fn park(&mut self, library: &Library, playlist: usize, index: usize) {
+        let Some(list) = library.playlists.get(playlist).filter(|list| index < list.songs.len()) else { return };
+        let _ = list;
+        let queue = self.items(library, playlist);
+        self.replace_queue(Some(playlist), queue, index);
+        self.playing = false;
+        self.buffering = false;
+        self.parked = true;
+        self.load(library);
     }
 
     /// 随机模式下，如果队列还没打乱过，现在打乱：正在放的排第一，插播的紧随其后
@@ -351,14 +369,14 @@ impl Player {
         }
     }
 
-    /// 下一首将播放的歌曲编号（用于后台提前预取缓存）
+    /// 下一首将播放的网易云歌曲编号（本地文件秒开无需预取）
     pub fn next_db(&self, library: &Library) -> Option<i64> {
         let at = self.upcoming()?;
         if at == self.index {
             return None;
         }
         let song = self.queue.get(at)?.song;
-        library.songs.get(song).map(|s| s.db)
+        library.songs.get(song).filter(|s| s.local_path.is_none()).map(|s| s.db)
     }
 
     pub fn next(&mut self, library: &Library) {
@@ -419,8 +437,12 @@ impl Player {
         }
     }
 
-    pub fn toggle(&mut self) {
+    pub fn toggle(&mut self, library: &Library) {
         if self.queue.is_empty() {
+            return;
+        }
+        if self.parked {
+            self.start(library);
             return;
         }
         self.playing = !self.playing;
@@ -643,7 +665,7 @@ mod tests {
     fn pausing_freezes_time() {
         let (library, mut player) = demo();
         player.tick(&library, 65.5);
-        player.toggle();
+        player.toggle(&library);
         player.tick(&library, 10.0);
         assert_eq!((player.elapsed().as_str(), player.remaining().as_str()), ("1:05", "2:40"));
     }
@@ -652,7 +674,7 @@ mod tests {
     fn nothing_playing_is_harmless() {
         let library = Library::default();
         let mut player = Player::default();
-        player.toggle();
+        player.toggle(&library);
         player.next(&library);
         player.previous(&library);
         player.set_mode(Mode::Shuffle);
@@ -669,7 +691,7 @@ mod tests {
         let mut player = Player::with_audio();
         player.play(&library, 0, 1);
         assert!(player.buffering);
-        assert_eq!(player.orders, [AudioOrder::Play(2)]);
+        assert_eq!(player.orders, [AudioOrder::Play { db: 2, local: None }]);
         player.orders.clear();
 
         // 引擎还没开始出声时，tick 不提前切歌
@@ -682,13 +704,21 @@ mod tests {
 
         player.on_ended(&library);
         assert_eq!(player.index, 2);
-        assert_eq!(player.orders, [AudioOrder::Play(3)]);
+        assert_eq!(player.orders, [AudioOrder::Play { db: 3, local: None }]);
 
         // 单曲循环在真实音频模式下重新播放同一首
         player.orders.clear();
         player.set_mode(Mode::LoopOne);
         player.on_ended(&library);
         assert_eq!(player.index, 2);
-        assert_eq!(player.orders, [AudioOrder::Play(3)]);
+        assert_eq!(player.orders, [AudioOrder::Play { db: 3, local: None }]);
+
+        // 启动恢复停泊态：不立即出声，点播放才发出 Play
+        player.orders.clear();
+        player.park(&library, 0, 4);
+        assert!(!player.playing && player.orders.is_empty());
+        player.toggle(&library);
+        assert!(player.playing);
+        assert_eq!(player.orders, [AudioOrder::Play { db: 5, local: None }]);
     }
 }

@@ -667,7 +667,7 @@ fn parse_song(item: &Value, liked: &HashSet<i64>) -> Option<Song> {
     let cover_url = album_obj["picUrl"].as_str().filter(|s| !s.is_empty()).map(https);
     let ms = item["dt"].as_u64().or_else(|| item["duration"].as_u64()).unwrap_or(0);
     let seconds = (ms / 1000) as u32;
-    Some(Song { db, title, artist: artists, album, seconds, liked: liked.contains(&db), cover_url })
+    Some(Song { db, title, artist: artists, album, seconds, liked: liked.contains(&db), cover_url, local_path: None })
 }
 
 fn https(url: &str) -> String {
